@@ -1,0 +1,250 @@
+package com.suyi.fit
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.suyi.fit.data.FitDatabase
+import com.suyi.fit.data.backup.BackupService
+import com.suyi.fit.data.backup.LegacyV1Importer
+import com.suyi.fit.data.seed.SeedPlan
+import com.suyi.fit.data.seed.V2DatabaseSeeder
+import com.suyi.fit.domain.MetricType
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class DataLayerTest {
+
+    private lateinit var database: FitDatabase
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        database = Room.inMemoryDatabaseBuilder(context, FitDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun seedingIsIdempotentAndComplete() = runTest {
+        val seeder = V2DatabaseSeeder(database)
+        seeder.seedIfNeeded()
+        val firstDays = database.workoutPlanDao().allDays()
+        val firstSlots = database.workoutPlanDao().allSlots()
+        val firstExercises = database.workoutPlanDao().allExercises()
+
+        // 重复注入：行数必须完全不变
+        seeder.seedIfNeeded()
+        seeder.seedIfNeeded()
+
+        assertEquals(4, database.workoutPlanDao().allDays().size)
+        assertEquals(firstDays.size, database.workoutPlanDao().allDays().size)
+        assertEquals(13, database.workoutPlanDao().allBlocks().size)
+        assertEquals(20, database.workoutPlanDao().allSlots().size)
+        assertEquals(20, database.workoutPlanDao().allExercises().size)
+        assertEquals(firstSlots.size, database.workoutPlanDao().allSlots().size)
+        assertEquals(firstExercises.size, database.workoutPlanDao().allExercises().size)
+
+        // 9 处缺省负重
+        val nullWeightSlots = database.workoutPlanDao().allSlots().filter { it.targetWeightKg == null }
+        assertEquals(SeedPlan.EXPECTED_NULL_WEIGHT_SLOTS, nullWeightSlots.size)
+    }
+
+    @Test
+    fun telemetryCalibratesUnilateralVolumeAndComputesE1Rm() = runTest {
+        V2DatabaseSeeder(database).seedIfNeeded()
+        val sessionDao = database.sessionExecutionDao()
+        val session = com.suyi.fit.data.entity.WorkoutSessionEntity(
+            id = "sess-1",
+            dayIdSnapshot = "v2_day_1",
+            dayTitleSnapshot = "上肢 A",
+            status = com.suyi.fit.domain.SessionStatus.COMPLETED,
+            startedAt = 1_700_000_000_000L,
+            lastActiveAt = 1_700_000_100_000L,
+            finishedAt = 1_700_000_100_000L
+        )
+        sessionDao.insertSessionIgnore(session)
+        val base = com.suyi.fit.data.entity.LoggedSetEntity(
+            id = "set-a",
+            sessionId = "sess-1",
+            exerciseId = "ex_single_arm_db_row_bench",
+            exerciseNameSnapshot = "手扶凳单臂哑铃划船",
+            blockIdSnapshot = "v2_day_1_block_a",
+            blockLabelSnapshot = "A组",
+            blockTypeSnapshot = com.suyi.fit.domain.BlockType.TRISET,
+            primaryMetricSnapshot = MetricType.WEIGHT_REPS,
+            lateralitySnapshot = com.suyi.fit.domain.Laterality.UNILATERAL,
+            roundIndex = 1,
+            isClusterSet = false,
+            actualWeightKg = 15.0,
+            actualReps = 8,
+            isWarmup = false,
+            completedAt = 1_700_000_010_000L
+        )
+        sessionDao.insertSetIgnore(base)
+        sessionDao.insertSetIgnore(base.copy(id = "set-b", completedAt = 1_700_000_020_000L))
+
+        val points = database.telemetryAndHistoryDao().telemetry("ex_single_arm_db_row_bench", 0L)
+        assertEquals(1, points.size)
+        val point = points.first()
+        assertEquals(15.0, point.topWeightKg!!, 1e-6)
+        // Epley: 15 * (1 + 8/30) = 19.0
+        assertEquals(19.0, point.estimated1RmKg!!, 1e-6)
+        // 单侧 ×2：15kg × 8次 × 2组 × 2侧 = 480
+        assertEquals(480.0, point.sessionVolumeKg, 1e-6)
+        assertTrue(point.setsBrief.contains("15kg×8"))
+        assertNotNull(database.telemetryAndHistoryDao().prSummary("ex_single_arm_db_row_bench").bestE1RmKg)
+    }
+
+    @Test
+    fun legacyImportRoutesOverloadedRepsAndMapsSlots() = runTest {
+        V2DatabaseSeeder(database).seedIfNeeded()
+        val json = LEGACY_FIXTURE
+        val report = LegacyV1Importer(database).import(json)
+        assertTrue(report.error, report.success)
+        assertEquals(2, report.sessionsImported)
+        assertEquals(4, report.setsImported)
+
+        val sets = database.sessionExecutionDao().allSets()
+        val isometric = sets.first { it.exerciseId == "ex_chin_up_isometric_hold" }
+        assertEquals(30, isometric.actualDurationSec)
+        assertNull(isometric.actualReps)
+
+        val distance = sets.first { it.exerciseId == "ex_single_arm_farmer_carry" }
+        assertEquals(30.0, distance.actualDistanceMeters!!, 1e-6)
+        assertNull(distance.actualReps)
+
+        val reps = sets.first { it.exerciseId == "ex_incline_db_press" }
+        assertEquals(8, reps.actualReps)
+        assertNull(reps.actualDurationSec)
+
+        // 槽位 ID 必须映射到规范主档，而不是留成 v1 的 plan:day-1:d1-a2
+        assertTrue(sets.none { it.exerciseId.startsWith("plan:") })
+        assertEquals(2, sets.count { it.exerciseId == "ex_incline_db_press" })
+
+        // 二次导入：幂等
+        val again = LegacyV1Importer(database).import(json)
+        assertTrue(again.success)
+        assertEquals(0, again.setsImported)
+        assertEquals(2, again.duplicateSessions)
+        assertEquals(4, database.sessionExecutionDao().totalSetCount())
+    }
+
+    @Test
+    fun backupRoundTripPreservesEverything() = runTest {
+        V2DatabaseSeeder(database).seedIfNeeded()
+        LegacyV1Importer(database).import(LEGACY_FIXTURE)
+        val service = BackupService(context, database)
+        val payload = service.exportJson()
+
+        val second = Room.inMemoryDatabaseBuilder(context, FitDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val report = BackupService(context, second).importJson(payload)
+            assertTrue(report.error, report.success)
+            assertEquals(
+                database.sessionExecutionDao().totalSetCount(),
+                second.sessionExecutionDao().totalSetCount()
+            )
+            assertEquals(20, second.workoutPlanDao().allExercises().size)
+            // 恢复后曲线立即可用
+            val points = second.telemetryAndHistoryDao().telemetry("ex_incline_db_press", 0L)
+            assertEquals(1, points.size)
+        } finally {
+            second.close()
+        }
+    }
+
+    companion object {
+        /** 两个归档会话：一个含次数动作，一个含等长 + 距离动作。 */
+        private val LEGACY_FIXTURE = """
+        {
+          "format": "fit-export",
+          "version": 1,
+          "exportedAt": "2026-01-02T08:00:00.000Z",
+          "current": { "status": "IDLE", "dateKey": "2026-01-02" },
+          "archives": [
+            {
+              "status": "ARCHIVED",
+              "dateKey": "2026-01-01",
+              "archivedAtMs": 1767261600000,
+              "session": {
+                "id": "v1-session-1",
+                "dateKey": "2026-01-01",
+                "startedAtMs": 1767254400000,
+                "updatedAtMs": 1767261500000,
+                "activeExerciseId": null,
+                "plan": { "dayId": "day-1", "dayNumber": 1, "title": "上肢 A", "subtitle": "旧版" },
+                "exercises": [
+                  {
+                    "id": "plan:day-1:d1-a2",
+                    "name": "上斜哑铃卧推",
+                    "plan": {
+                      "dayId": "day-1", "blockId": "d1-a", "blockTitle": "A组", "blockKind": "triset",
+                      "targetLabel": "8 次", "metric": "reps", "perSide": false, "rounds": 3, "bodyweight": false, "round": 1
+                    },
+                    "sets": [
+                      { "id": "s1", "weightTenths": 100, "reps": 8, "completedAtMs": 1767254500000, "setIndex": 1 },
+                      { "id": "s2", "weightTenths": 100, "reps": 8, "completedAtMs": 1767254800000, "setIndex": 2 }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "status": "ARCHIVED",
+              "dateKey": "2025-12-30",
+              "archivedAtMs": 1767100000000,
+              "session": {
+                "id": "v1-session-2",
+                "dateKey": "2025-12-30",
+                "startedAtMs": 1767090000000,
+                "updatedAtMs": 1767099900000,
+                "activeExerciseId": null,
+                "plan": { "dayId": "day-1", "dayNumber": 1, "title": "上肢 A", "subtitle": "旧版" },
+                "exercises": [
+                  {
+                    "id": "plan:day-1:d1-b2",
+                    "name": "引体屈臂悬垂",
+                    "plan": {
+                      "dayId": "day-1", "blockId": "d1-b", "blockTitle": "B组", "blockKind": "superset",
+                      "targetLabel": "20-40 秒", "metric": "seconds", "perSide": false, "rounds": 3, "bodyweight": true, "round": 2
+                    },
+                    "sets": [
+                      { "id": "s3", "weightTenths": 0, "reps": 30, "completedAtMs": 1767090100000, "setIndex": 1 }
+                    ]
+                  },
+                  {
+                    "id": "plan:day-4:d4-4-2",
+                    "name": "单手农夫行走",
+                    "plan": {
+                      "dayId": "day-4", "blockId": "d4-4", "blockTitle": "4组", "blockKind": "superset",
+                      "targetLabel": "30 米/侧", "metric": "meters", "perSide": true, "rounds": 3, "bodyweight": false, "round": 1
+                    },
+                    "sets": [
+                      { "id": "s4", "weightTenths": 200, "reps": 30, "completedAtMs": 1767090200000, "setIndex": 1 }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+        """.trimIndent()
+    }
+}

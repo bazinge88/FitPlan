@@ -1,0 +1,332 @@
+package com.suyi.fit.data.backup
+
+import android.content.Context
+import android.net.Uri
+import androidx.room.withTransaction
+import com.suyi.fit.data.FitDatabase
+import com.suyi.fit.data.entity.BlockExerciseEntity
+import com.suyi.fit.data.entity.ExerciseMasterEntity
+import com.suyi.fit.data.entity.LoggedSetEntity
+import com.suyi.fit.data.entity.WorkoutBlockEntity
+import com.suyi.fit.data.entity.WorkoutDayEntity
+import com.suyi.fit.data.entity.WorkoutSessionEntity
+import com.suyi.fit.domain.BlockType
+import com.suyi.fit.domain.Invariants
+import com.suyi.fit.domain.Laterality
+import com.suyi.fit.domain.MetricType
+import com.suyi.fit.domain.SessionStatus
+import java.time.Instant
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * 本地全量备份/恢复（SAF，零网络）。
+ * 同时兼容两个入口：v2 自身备份（fit-v2-backup）与 v1 旧备份（fit-export）。
+ */
+class BackupService(
+    private val context: Context,
+    private val database: FitDatabase
+) {
+    private val legacyImporter = LegacyV1Importer(database)
+
+    suspend fun exportJson(): String = withContext(Dispatchers.IO) {
+        val planDao = database.workoutPlanDao()
+        val sessionDao = database.sessionExecutionDao()
+        val days = planDao.allDays().map { it.day }
+        val blocks = planDao.allBlocks()
+        val slots = planDao.allSlots()
+        val exercises = planDao.allExercises()
+        val sessions = sessionDao.allSessions()
+        val sets = sessionDao.allSets()
+
+        val root = Json.obj(
+            "format" to Json.str(FORMAT_V2),
+            "version" to Json.int(2),
+            "exportedAt" to Json.str(Instant.now().toString()),
+            "template" to Json.obj(
+                "days" to Json.arr(days.map { dayJson(it) }),
+                "blocks" to Json.arr(blocks.map { blockJson(it) }),
+                "slots" to Json.arr(slots.map { slotJson(it) }),
+                "exercises" to Json.arr(exercises.map { exerciseJson(it) })
+            ),
+            "sessions" to Json.arr(sessions.map { sessionJson(it) }),
+            "sets" to Json.arr(sets.map { setJson(it) })
+        )
+        Json.write(root)
+    }
+
+    suspend fun importJson(text: String): ImportReport {
+        if (text.length > Invariants.MAX_IMPORT_BYTES) {
+            return ImportReport.failure("备份文件超过 16MB 上限")
+        }
+        val root = Json.parse(text)?.asObject() ?: return ImportReport.failure("不是合法 JSON")
+        return when (root.string("format")) {
+            FORMAT_V2 -> importV2(root)
+            "fit-export" -> legacyImporter.import(text)
+            else -> ImportReport.failure("无法识别的备份格式")
+        }
+    }
+
+    private suspend fun importV2(root: JsonValue.Obj): ImportReport {
+        var sessions = 0
+        var sets = 0
+        var duplicates = 0
+        var custom = 0
+        database.withTransaction {
+            val planDao = database.workoutPlanDao()
+            val sessionDao = database.sessionExecutionDao()
+            val template = root.obj("template")
+
+            for (value in template?.array("exercises").orEmpty()) {
+                val obj = value.asObject() ?: continue
+                val id = obj.string("id") ?: continue
+                planDao.insertExercise(
+                    ExerciseMasterEntity(
+                        id = id,
+                        name = obj.string("name") ?: continue,
+                        primaryMetric = metricOf(obj.string("primaryMetric")),
+                        laterality = lateralityOf(obj.string("laterality")),
+                        unitSuffix = obj.string("unitSuffix"),
+                        latestWeightKg = obj.double("latestWeightKg")
+                    )
+                )
+            }
+            for (value in template?.array("days").orEmpty()) {
+                val obj = value.asObject() ?: continue
+                val id = obj.string("id") ?: continue
+                planDao.insertDay(
+                    WorkoutDayEntity(
+                        id = id,
+                        title = obj.string("title") ?: "训练日",
+                        subtitle = obj.string("subtitle") ?: "",
+                        sortOrder = obj.int("sortOrder") ?: 0
+                    )
+                )
+            }
+            for (value in template?.array("blocks").orEmpty()) {
+                val obj = value.asObject() ?: continue
+                val id = obj.string("id") ?: continue
+                val dayId = obj.string("dayId") ?: continue
+                planDao.insertBlocks(
+                    listOf(
+                        WorkoutBlockEntity(
+                            id = id,
+                            dayId = dayId,
+                            blockType = blockTypeOf(obj.string("blockType")),
+                            targetRoundsMin = obj.int("targetRoundsMin") ?: 1,
+                            targetRoundsMax = obj.int("targetRoundsMax") ?: 1,
+                            restAfterRoundSec = obj.int("restAfterRoundSec") ?: 90,
+                            sortOrder = obj.int("sortOrder") ?: 0
+                        )
+                    )
+                )
+            }
+            for (value in template?.array("slots").orEmpty()) {
+                val obj = value.asObject() ?: continue
+                val id = obj.string("id") ?: continue
+                val blockId = obj.string("blockId") ?: continue
+                val exerciseId = obj.string("exerciseId") ?: continue
+                planDao.insertSlots(
+                    listOf(
+                        BlockExerciseEntity(
+                            id = id,
+                            blockId = blockId,
+                            exerciseId = exerciseId,
+                            code = obj.string("code") ?: "?",
+                            targetWeightKg = obj.double("targetWeightKg"),
+                            targetRepsMin = obj.int("targetRepsMin"),
+                            targetRepsMax = obj.int("targetRepsMax"),
+                            clusterPattern = obj.string("clusterPattern"),
+                            intraSetRestSec = obj.int("intraSetRestSec"),
+                            targetDurationSecMin = obj.int("targetDurationSecMin"),
+                            targetDurationSecMax = obj.int("targetDurationSecMax"),
+                            targetDistanceMeters = obj.double("targetDistanceMeters"),
+                            cueText = obj.string("cueText"),
+                            finalSetCueText = obj.string("finalSetCueText"),
+                            sortOrder = obj.int("sortOrder") ?: 0
+                        )
+                    )
+                )
+            }
+
+            for (value in root.array("sessions")) {
+                val obj = value.asObject() ?: continue
+                val id = obj.string("id") ?: continue
+                if (sessionDao.sessionCount(id) > 0) {
+                    duplicates++
+                    continue
+                }
+                val inserted = sessionDao.insertSessionIgnore(
+                    WorkoutSessionEntity(
+                        id = id,
+                        dayIdSnapshot = obj.string("dayIdSnapshot") ?: "v2_imported",
+                        dayTitleSnapshot = obj.string("dayTitleSnapshot") ?: "导入训练",
+                        status = statusOf(obj.string("status")),
+                        startedAt = obj.long("startedAt") ?: continue,
+                        lastActiveAt = obj.long("lastActiveAt") ?: 0L,
+                        finishedAt = obj.long("finishedAt"),
+                        activeBlockId = null,
+                        activeRoundIndex = 0,
+                        activeSlotIndex = 0
+                    )
+                )
+                if (inserted != -1L) sessions++
+            }
+
+            for (value in root.array("sets")) {
+                val obj = value.asObject() ?: continue
+                val id = obj.string("id") ?: continue
+                val logged = LoggedSetEntity(
+                    id = id,
+                    sessionId = obj.string("sessionId") ?: continue,
+                    exerciseId = obj.string("exerciseId") ?: continue,
+                    exerciseNameSnapshot = obj.string("exerciseNameSnapshot") ?: "动作",
+                    blockIdSnapshot = obj.string("blockIdSnapshot") ?: "imported",
+                    blockLabelSnapshot = obj.string("blockLabelSnapshot") ?: "组合",
+                    blockTypeSnapshot = blockTypeOf(obj.string("blockTypeSnapshot")),
+                    primaryMetricSnapshot = metricOf(obj.string("primaryMetricSnapshot")),
+                    lateralitySnapshot = lateralityOf(obj.string("lateralitySnapshot")),
+                    roundIndex = obj.int("roundIndex") ?: 1,
+                    isClusterSet = obj.bool("isClusterSet") ?: false,
+                    clusterSplitsDone = obj.string("clusterSplitsDone"),
+                    actualWeightKg = obj.double("actualWeightKg"),
+                    actualReps = obj.int("actualReps"),
+                    actualDurationSec = obj.int("actualDurationSec"),
+                    actualDistanceMeters = obj.double("actualDistanceMeters"),
+                    isWarmup = obj.bool("isWarmup") ?: false,
+                    completedAt = obj.long("completedAt") ?: continue
+                )
+                if (sessionDao.insertSetIgnore(logged) != -1L) sets++
+            }
+        }
+        if (sessions == 0 && duplicates == 0 && sets == 0) {
+            return ImportReport.failure("备份中没有可恢复的训练数据")
+        }
+        return ImportReport(sessions, sets, duplicates, custom)
+    }
+
+    suspend fun exportTo(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = exportJson().toByteArray(Charsets.UTF_8)
+            val stream = context.contentResolver.openOutputStream(uri)
+                ?: error("无法写入目标文件")
+            stream.use { it.write(payload) }
+        }
+    }
+
+    suspend fun importFrom(uri: Uri): ImportReport = withContext(Dispatchers.IO) {
+        val text = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val buffer = ByteArray(64 * 1024)
+                val builder = java.io.ByteArrayOutputStream()
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > Invariants.MAX_IMPORT_BYTES) return@use null
+                    builder.write(buffer, 0, read)
+                }
+                builder.toString("UTF-8")
+            }
+        }.getOrNull() ?: return@withContext ImportReport.failure("读取备份文件失败")
+
+        importJson(text ?: return@withContext ImportReport.failure("备份文件超过 16MB 上限"))
+    }
+
+    fun suggestedFileName(prefix: String): String =
+        prefix + "-" + Instant.now().toString().replace(':', '-').take(19) + ".json"
+
+    // ---- 序列化 ----
+
+    private fun dayJson(day: WorkoutDayEntity) = Json.obj(
+        "id" to Json.str(day.id),
+        "title" to Json.str(day.title),
+        "subtitle" to Json.str(day.subtitle),
+        "sortOrder" to Json.int(day.sortOrder)
+    )
+
+    private fun blockJson(block: WorkoutBlockEntity) = Json.obj(
+        "id" to Json.str(block.id),
+        "dayId" to Json.str(block.dayId),
+        "blockType" to Json.str(block.blockType.name),
+        "targetRoundsMin" to Json.int(block.targetRoundsMin),
+        "targetRoundsMax" to Json.int(block.targetRoundsMax),
+        "restAfterRoundSec" to Json.int(block.restAfterRoundSec),
+        "sortOrder" to Json.int(block.sortOrder)
+    )
+
+    private fun slotJson(slot: BlockExerciseEntity) = Json.obj(
+        "id" to Json.str(slot.id),
+        "blockId" to Json.str(slot.blockId),
+        "exerciseId" to Json.str(slot.exerciseId),
+        "code" to Json.str(slot.code),
+        "targetWeightKg" to Json.num(slot.targetWeightKg),
+        "targetRepsMin" to Json.int(slot.targetRepsMin),
+        "targetRepsMax" to Json.int(slot.targetRepsMax),
+        "clusterPattern" to Json.str(slot.clusterPattern),
+        "intraSetRestSec" to Json.int(slot.intraSetRestSec),
+        "targetDurationSecMin" to Json.int(slot.targetDurationSecMin),
+        "targetDurationSecMax" to Json.int(slot.targetDurationSecMax),
+        "targetDistanceMeters" to Json.num(slot.targetDistanceMeters),
+        "cueText" to Json.str(slot.cueText),
+        "finalSetCueText" to Json.str(slot.finalSetCueText),
+        "sortOrder" to Json.int(slot.sortOrder)
+    )
+
+    private fun exerciseJson(exercise: ExerciseMasterEntity) = Json.obj(
+        "id" to Json.str(exercise.id),
+        "name" to Json.str(exercise.name),
+        "primaryMetric" to Json.str(exercise.primaryMetric.name),
+        "laterality" to Json.str(exercise.laterality.name),
+        "unitSuffix" to Json.str(exercise.unitSuffix),
+        "latestWeightKg" to Json.num(exercise.latestWeightKg)
+    )
+
+    private fun sessionJson(session: WorkoutSessionEntity) = Json.obj(
+        "id" to Json.str(session.id),
+        "dayIdSnapshot" to Json.str(session.dayIdSnapshot),
+        "dayTitleSnapshot" to Json.str(session.dayTitleSnapshot),
+        "status" to Json.str(session.status.name),
+        "startedAt" to Json.long(session.startedAt),
+        "lastActiveAt" to Json.long(session.lastActiveAt),
+        "finishedAt" to Json.long(session.finishedAt)
+    )
+
+    private fun setJson(set: LoggedSetEntity) = Json.obj(
+        "id" to Json.str(set.id),
+        "sessionId" to Json.str(set.sessionId),
+        "exerciseId" to Json.str(set.exerciseId),
+        "exerciseNameSnapshot" to Json.str(set.exerciseNameSnapshot),
+        "blockIdSnapshot" to Json.str(set.blockIdSnapshot),
+        "blockLabelSnapshot" to Json.str(set.blockLabelSnapshot),
+        "blockTypeSnapshot" to Json.str(set.blockTypeSnapshot.name),
+        "primaryMetricSnapshot" to Json.str(set.primaryMetricSnapshot.name),
+        "lateralitySnapshot" to Json.str(set.lateralitySnapshot.name),
+        "roundIndex" to Json.int(set.roundIndex),
+        "isClusterSet" to Json.bool(set.isClusterSet),
+        "clusterSplitsDone" to Json.str(set.clusterSplitsDone),
+        "actualWeightKg" to Json.num(set.actualWeightKg),
+        "actualReps" to Json.int(set.actualReps),
+        "actualDurationSec" to Json.int(set.actualDurationSec),
+        "actualDistanceMeters" to Json.num(set.actualDistanceMeters),
+        "isWarmup" to Json.bool(set.isWarmup),
+        "completedAt" to Json.long(set.completedAt)
+    )
+
+    private fun metricOf(raw: String?): MetricType =
+        raw?.let { runCatching { MetricType.valueOf(it) }.getOrNull() } ?: MetricType.WEIGHT_REPS
+
+    private fun lateralityOf(raw: String?): Laterality =
+        raw?.let { runCatching { Laterality.valueOf(it) }.getOrNull() } ?: Laterality.BILATERAL
+
+    private fun blockTypeOf(raw: String?): BlockType =
+        raw?.let { runCatching { BlockType.valueOf(it) }.getOrNull() } ?: BlockType.STRAIGHT
+
+    private fun statusOf(raw: String?): SessionStatus =
+        raw?.let { runCatching { SessionStatus.valueOf(it) }.getOrNull() } ?: SessionStatus.COMPLETED
+
+    companion object {
+        const val FORMAT_V2 = "fit-v2-backup"
+    }
+}

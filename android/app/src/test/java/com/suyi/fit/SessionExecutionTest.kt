@@ -1,0 +1,168 @@
+package com.suyi.fit
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.suyi.fit.data.FitDatabase
+import com.suyi.fit.data.PlanRepository
+import com.suyi.fit.data.SessionRepository
+import com.suyi.fit.data.seed.V2DatabaseSeeder
+import com.suyi.fit.domain.SessionStatus
+import com.suyi.fit.domain.fsm.WorkoutFsm
+import com.suyi.fit.platform.FakeMonotonicClock
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class SessionExecutionTest {
+
+    private lateinit var database: FitDatabase
+    private lateinit var repository: SessionRepository
+    private lateinit var clock: FakeMonotonicClock
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() = runTest {
+        context = ApplicationProvider.getApplicationContext()
+        database = Room.inMemoryDatabaseBuilder(context, FitDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        V2DatabaseSeeder(database).seedIfNeeded()
+        clock = FakeMonotonicClock()
+        repository = SessionRepository(
+            dao = database.sessionExecutionDao(),
+            planRepository = PlanRepository(database.workoutPlanDao()),
+            clock = clock
+        )
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun completingSetsPersistsCursorAndRemembersWeight() = runTest {
+        val state = repository.newSession("v2_day_1")
+        assertNotNull(state)
+
+        // 首个动作（跪姿肩环绕）默认 10kg，首次改为 20kg 应回写到主档
+        val transition = repository.handle(
+            state!!,
+            WorkoutFsm.Action.CompleteSet(
+                weightKg = 20.0,
+                reps = 10,
+                durationSec = null,
+                distanceMeters = null,
+                elapsedNow = clock.elapsedRealtimeMs(),
+                wallNow = clock.wallClockMs()
+            )
+        )
+        assertEquals(1, transition.state.slotIndex)
+
+        val saved = database.workoutPlanDao().exercise("ex_kneeling_shoulder_circle")
+        assertEquals(20.0, saved?.latestWeightKg!!, 1e-6)
+
+        val session = repository.session(state.sessionId)
+        assertEquals(1, session?.activeSlotIndex)
+        assertEquals(1, database.sessionExecutionDao().totalSetCount())
+    }
+
+    @Test
+    fun coldStartRestoresCursorAndRestTarget() = runTest {
+        var state = repository.newSession("v2_day_2")!!
+        // 群聚 3+3：完成第一段 → 进入 15s 微间歇
+        state = repository.handle(
+            state,
+            WorkoutFsm.Action.CompleteSet(10.0, 3, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs())
+        ).state
+        assertEquals(1, state.clusterStage)
+        assertNotNull(state.rest)
+
+        // 模拟进程被杀：内存状态全丢，只靠 Room 里的游标与时间戳重建
+        val restored = repository.restore()
+        assertNotNull(restored)
+        assertEquals("v2_day_2", restored!!.dayId)
+        assertEquals(state.clusterStage, restored.clusterStage)
+        assertNotNull(restored.rest)
+        assertEquals(state.rest!!.targetElapsedMs, restored.rest!!.targetElapsedMs)
+        // 微间歇没有落盘任何"整组"，只有第一段
+        assertEquals(0, repository.setsForSession(state.sessionId).size)
+
+        // 息屏 20 秒后恢复：剩余时间由单调目标时间戳派生
+        clock.advance(20_000L)
+        val remaining = restored.rest!!.remainingMs(clock.elapsedRealtimeMs(), clock.wallClockMs())
+        assertEquals(0L, remaining)
+    }
+
+    @Test
+    fun crossDaySwitchKeepsSingleOpenSession() = runTest {
+        val day1 = repository.newSession("v2_day_1")!!
+
+        clock.advance(5_000L)
+        val day2 = repository.switchDay(day1, "v2_day_2", suspendCurrent = true)!!
+        assertEquals("v2_day_2", day2.dayId)
+
+        val paused = repository.session(day1.sessionId)
+        assertEquals(SessionStatus.PAUSED, paused?.status)
+
+        val open = repository.resumable()
+        assertEquals(day2.sessionId, open?.id)
+
+        // 切回 Day 1：挂起 Day 2，恢复 Day 1 游标
+        clock.advance(5_000L)
+        val backToDay1 = repository.switchDay(day2, "v2_day_1", suspendCurrent = true)!!
+        assertEquals("v2_day_1", backToDay1.dayId)
+        val restored = repository.restore()
+        assertEquals("v2_day_1", restored?.dayId)
+
+        // 幂等：重复切换到当前日不产生幽灵会话
+        val same = repository.switchDay(restored, "v2_day_1", suspendCurrent = true)
+        assertEquals(restored?.sessionId, same?.sessionId)
+
+        // 不变量：任何时刻至多一个 ACTIVE；挂起会话可以并存（这正是"随时切回"的前提）
+        val activeSessions = database.sessionExecutionDao().allSessions()
+            .filter { it.status == SessionStatus.ACTIVE }
+        assertEquals(1, activeSessions.size)
+    }
+
+    @Test
+    fun finishingLastBlockClosesSessionAndShowsInHistory() = runTest {
+        var state = repository.newSession("v2_day_2")!!
+        // 群聚组需要两段点击，因此动作次数 > 组数；跑到状态机关闭为止
+        var actions = 0
+        while (state.status == SessionStatus.ACTIVE && actions < 60) {
+            clock.advance(1_000L)
+            state = repository.handle(
+                state,
+                WorkoutFsm.Action.CompleteSet(
+                    weightKg = 20.0,
+                    reps = 8,
+                    durationSec = null,
+                    distanceMeters = null,
+                    elapsedNow = clock.elapsedRealtimeMs(),
+                    wallNow = clock.wallClockMs()
+                )
+            ).state
+            actions++
+        }
+        val totalSets = repository.setsForSession(state.sessionId).size
+        assertEquals(SessionStatus.COMPLETED, state.status)
+        assertFalse(state.rest != null)
+
+        val timeline = database.telemetryAndHistoryDao().timeline(10)
+        assertEquals(1, timeline.size)
+        assertEquals(totalSets, timeline.first().setCount)
+        assertEquals(state.setsPlanned, totalSets)
+        assertNotNull(timeline.first().finishedAt)
+    }
+}

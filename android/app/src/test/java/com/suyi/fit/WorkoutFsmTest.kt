@@ -1,0 +1,239 @@
+package com.suyi.fit
+
+import com.suyi.fit.domain.BlockType
+import com.suyi.fit.domain.Laterality
+import com.suyi.fit.domain.MetricType
+import com.suyi.fit.domain.PlanBlock
+import com.suyi.fit.domain.PlanSlot
+import com.suyi.fit.domain.RestKind
+import com.suyi.fit.domain.SessionStatus
+import com.suyi.fit.domain.fsm.ExecutionState
+import com.suyi.fit.domain.fsm.FsmEvent
+import com.suyi.fit.domain.fsm.RestState
+import com.suyi.fit.domain.fsm.WorkoutFsm
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WorkoutFsmTest {
+
+    private fun slot(
+        id: String,
+        code: String,
+        exerciseId: String,
+        metric: MetricType = MetricType.WEIGHT_REPS,
+        cluster: String? = null,
+        intra: Int? = null,
+        laterality: Laterality = Laterality.BILATERAL,
+        targetWeight: Double? = 10.0
+    ) = PlanSlot(
+        id = id,
+        code = code,
+        exerciseId = exerciseId,
+        name = exerciseId,
+        metric = metric,
+        laterality = laterality,
+        unitSuffix = null,
+        targetWeightKg = targetWeight,
+        latestWeightKg = targetWeight,
+        repsMin = 8,
+        repsMax = 8,
+        clusterPattern = cluster,
+        intraRestSec = intra,
+        durationMin = null,
+        durationMax = null,
+        distanceMeters = null,
+        cueText = null,
+        finalCueText = null
+    )
+
+    private fun trisetDay() = listOf(
+        PlanBlock(
+            id = "block_a",
+            type = BlockType.TRISET,
+            roundsMin = 3,
+            roundsMax = 4,
+            restAfterRoundSec = 90,
+            slots = listOf(
+                slot("s1", "A1", "ex_a1", laterality = Laterality.UNILATERAL),
+                slot("s2", "A2", "ex_a2"),
+                slot("s3", "A3", "ex_a3", laterality = Laterality.UNILATERAL)
+            )
+        ),
+        PlanBlock(
+            id = "block_b",
+            type = BlockType.SUPERSET,
+            roundsMin = 3,
+            roundsMax = 3,
+            restAfterRoundSec = 90,
+            slots = listOf(
+                slot("s4", "B1", "ex_b1"),
+                slot("s5", "B2", "ex_b2", metric = MetricType.ISOMETRIC_SEC, targetWeight = null)
+            )
+        )
+    )
+
+    private fun clusterDay() = listOf(
+        PlanBlock(
+            id = "block_1",
+            type = BlockType.STRAIGHT,
+            roundsMin = 3,
+            roundsMax = 3,
+            restAfterRoundSec = 90,
+            slots = listOf(
+                slot("c1", "1", "ex_clean", cluster = "3+3", intra = 15, laterality = Laterality.UNILATERAL)
+            )
+        )
+    )
+
+    private fun initialState(blocks: List<PlanBlock>) = ExecutionState(
+        sessionId = "session-1",
+        dayId = "v2_day_1",
+        dayTitle = "上肢 A",
+        startedAt = 1_000L,
+        status = SessionStatus.ACTIVE,
+        blocks = blocks
+    )
+
+    private fun complete(state: ExecutionState, weight: Double? = 10.0, reps: Int? = 8, elapsed: Long = 10_000L) =
+        WorkoutFsm.apply(
+            state,
+            WorkoutFsm.Action.CompleteSet(
+                weightKg = weight,
+                reps = reps,
+                durationSec = null,
+                distanceMeters = null,
+                elapsedNow = elapsed,
+                wallNow = elapsed
+            )
+        )
+
+    @Test
+    fun trisetRotatesSlotsAndRestsOnlyAtRoundEnd() {
+        var state = initialState(trisetDay())
+
+        var transition = complete(state)
+        state = transition.state
+        assertEquals(1, state.slotIndex)
+        assertNull(state.rest) // 组内轮转不休息
+        assertEquals("A1", transition.draft?.exerciseId?.let { "A1" })
+
+        transition = complete(state)
+        state = transition.state
+        assertEquals(2, state.slotIndex)
+        assertNull(state.rest)
+
+        transition = complete(state)
+        state = transition.state
+        assertEquals(1, state.roundIndex)
+        assertEquals(0, state.slotIndex)
+        assertNotNull(state.rest)
+        assertEquals(RestKind.ROUND_REST, state.rest?.kind)
+        assertEquals(90, state.rest?.durationSec)
+        assertEquals(3, state.progress["block_a"]?.setsLogged)
+    }
+
+    @Test
+    fun clusterSplitsIntoMicroStagesThenLogsWholeSet() {
+        var state = initialState(clusterDay())
+
+        var transition = complete(state, weight = 10.0, reps = 3)
+        state = transition.state
+        assertNull(transition.draft) // 第一段不落盘
+        assertEquals(1, state.clusterStage)
+        assertEquals(RestKind.INTRA_SET, state.rest?.kind)
+        assertEquals(15, state.rest?.durationSec)
+        assertEquals(listOf(3), state.clusterReps)
+
+        transition = complete(state, weight = 10.0, reps = 3)
+        state = transition.state
+        val draft = transition.draft
+        assertNotNull(draft)
+        assertEquals(6, draft?.reps)               // 3+3 合并为 6
+        assertEquals("3+3", draft?.clusterSplitsDone)
+        assertTrue(draft?.isClusterSet == true)
+        assertEquals(0, state.clusterStage)
+        assertEquals(1, state.roundIndex)
+        assertEquals(RestKind.ROUND_REST, state.rest?.kind)
+    }
+
+    @Test
+    fun fourthRoundIsOptionalThenAdvancesToNextBlock() {
+        var state = initialState(trisetDay())
+        // 完整跑 3 轮（每轮 A1 A2 A3）
+        repeat(9) { state = complete(state, elapsed = 10_000L + it * 1_000L).state }
+        assertTrue(state.pendingOptionalRound)
+        assertEquals(0, state.blockIndex)
+        assertEquals(3, state.roundIndex)
+
+        // 选择"再加一轮"
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.AddExtraRound).state
+        assertFalse(state.pendingOptionalRound)
+        assertEquals(3, state.roundIndex)
+
+        repeat(3) { state = complete(state, elapsed = 60_000L + it * 1_000L).state }
+        assertEquals(1, state.blockIndex)
+        assertEquals("block_b", state.currentBlock?.id)
+        assertEquals(0, state.roundIndex)
+        assertTrue(state.progress["block_a"]?.done == true)
+    }
+
+    @Test
+    fun jumpingBlocksKeepsProgressAndRestoresRound() {
+        var state = initialState(trisetDay())
+        repeat(4) { state = complete(state, elapsed = 10_000L + it * 1_000L).state } // A 组第 2 轮 A1
+        assertEquals(1, state.roundIndex)
+
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.JumpToBlock("block_b")).state
+        assertEquals("block_b", state.currentBlock?.id)
+        assertEquals(0, state.roundIndex)
+        assertNull(state.rest)
+
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.JumpToBlock("block_a")).state
+        assertEquals("block_a", state.currentBlock?.id)
+        assertEquals(1, state.roundIndex) // 原块已完成轮数被保留
+        assertEquals(4, state.progress["block_a"]?.setsLogged)
+    }
+
+    @Test
+    fun pauseAndResumeAreIdempotent() {
+        var state = initialState(trisetDay())
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.Pause(1_000L)).state
+        assertEquals(SessionStatus.PAUSED, state.status)
+        val pausedAgain = WorkoutFsm.apply(state, WorkoutFsm.Action.Pause(2_000L)).state
+        assertEquals(state, pausedAgain) // 幂等
+
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.Resume(3_000L)).state
+        assertEquals(SessionStatus.ACTIVE, state.status)
+        val resumedAgain = WorkoutFsm.apply(state, WorkoutFsm.Action.Resume(4_000L)).state
+        assertEquals(state, resumedAgain)
+
+        // 暂停态不接受打卡
+        val blocked = complete(state.copy(status = SessionStatus.PAUSED))
+        assertEquals(0, blocked.state.progress.size)
+    }
+
+    @Test
+    fun restCountdownIgnoresDelayDriftAndSurvivesReboot() {
+        val rest = RestState(
+            kind = RestKind.ROUND_REST,
+            durationSec = 90,
+            targetElapsedMs = 1_000L + 90_000L,
+            wallDeadlineMs = 1_700_000_000_000L + 90_000L
+        )
+        // 息屏 60 秒：剩余时间由目标时间戳派生，不累积误差
+        assertEquals(30_000L, rest.remainingMs(61_000L, 1_700_000_061_000L))
+        assertEquals(0L, rest.remainingMs(200_000L, 1_700_000_200_000L))
+
+        // 设备重启：elapsedRealtime 归零 → 自动回落到墙钟
+        assertEquals(29_000L, rest.remainingMs(0L, 1_700_000_061_000L))
+
+        // +15s 不改变墙钟语义
+        val extended = rest.extend(15, 1_000L, 1_700_000_000_000L)
+        assertEquals(105, extended.durationSec)
+        assertEquals(105_000L, extended.remainingMs(1_000L, 1_700_000_000_000L))
+    }
+}

@@ -1,0 +1,147 @@
+package com.suyi.fit.data.dao
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Transaction
+import androidx.room.Update
+import com.suyi.fit.data.entity.LoggedSetEntity
+import com.suyi.fit.data.entity.WorkoutSessionEntity
+import com.suyi.fit.data.entity.SessionWithSets
+import com.suyi.fit.domain.SessionStatus
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+abstract class SessionExecutionDao {
+
+    @Query(
+        """
+        SELECT * FROM workout_sessions
+        WHERE status IN ('ACTIVE', 'PAUSED')
+        ORDER BY CASE status WHEN 'ACTIVE' THEN 0 ELSE 1 END, last_active_at DESC LIMIT 1
+        """
+    )
+    abstract fun observeResumableSession(): Flow<WorkoutSessionEntity?>
+
+    @Query(
+        """
+        SELECT * FROM workout_sessions
+        WHERE status IN ('ACTIVE', 'PAUSED')
+        ORDER BY CASE status WHEN 'ACTIVE' THEN 0 ELSE 1 END, last_active_at DESC LIMIT 1
+        """
+    )
+    abstract suspend fun resumableSession(): WorkoutSessionEntity?
+
+    @Query("SELECT * FROM workout_sessions WHERE id = :sessionId")
+    abstract suspend fun session(sessionId: String): WorkoutSessionEntity?
+
+    @Query("SELECT * FROM workout_sessions WHERE day_id_snapshot = :dayId AND status = 'PAUSED' ORDER BY last_active_at DESC LIMIT 1")
+    abstract suspend fun pausedSessionForDay(dayId: String): WorkoutSessionEntity?
+
+    @Query("SELECT * FROM workout_sessions WHERE id = :sessionId")
+    abstract fun observeSession(sessionId: String): Flow<WorkoutSessionEntity?>
+
+    @Query("SELECT * FROM logged_sets WHERE session_id = :sessionId ORDER BY completed_at ASC, round_index ASC")
+    abstract fun observeSets(sessionId: String): Flow<List<LoggedSetEntity>>
+
+    @Query("SELECT * FROM logged_sets WHERE session_id = :sessionId ORDER BY completed_at ASC")
+    abstract suspend fun setsForSession(sessionId: String): List<LoggedSetEntity>
+
+    @Transaction
+    @Query("SELECT * FROM workout_sessions WHERE id = :sessionId")
+    abstract suspend fun sessionWithSets(sessionId: String): SessionWithSets?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    abstract suspend fun upsertSession(session: WorkoutSessionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    abstract suspend fun insertSessionIgnore(session: WorkoutSessionEntity): Long
+
+    @Query("SELECT COUNT(*) FROM workout_sessions WHERE id = :sessionId")
+    abstract suspend fun sessionCount(sessionId: String): Int
+
+    @Update
+    abstract suspend fun updateSession(session: WorkoutSessionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    abstract suspend fun insertSetIgnore(set: LoggedSetEntity): Long
+
+    @Update
+    abstract suspend fun updateSet(set: LoggedSetEntity)
+
+    @Query("DELETE FROM logged_sets WHERE id = :setId")
+    abstract suspend fun deleteSet(setId: String)
+
+    @Query("UPDATE exercises_master SET latest_weight_kg = :weightKg WHERE id = :exerciseId")
+    abstract suspend fun updateLatestWeight(exerciseId: String, weightKg: Double?)
+
+    @Query("SELECT COUNT(*) FROM logged_sets WHERE session_id = :sessionId")
+    abstract suspend fun setCount(sessionId: String): Int
+
+    @Query("SELECT COUNT(*) FROM logged_sets WHERE session_id = :sessionId AND block_id_snapshot = :blockId")
+    abstract suspend fun setCountForBlock(sessionId: String, blockId: String): Int
+
+    @Query("SELECT * FROM workout_sessions ORDER BY started_at ASC")
+    abstract suspend fun allSessions(): List<WorkoutSessionEntity>
+
+    @Query("SELECT * FROM logged_sets ORDER BY completed_at ASC")
+    abstract suspend fun allSets(): List<LoggedSetEntity>
+
+    @Query("SELECT COUNT(*) FROM logged_sets")
+    abstract suspend fun totalSetCount(): Int
+
+    @Query(
+        """
+        UPDATE workout_sessions SET
+            status = :status,
+            last_active_at = :lastActiveAt,
+            active_block_id = :activeBlockId,
+            active_round_index = :roundIndex,
+            active_slot_index = :slotIndex,
+            cluster_stage = :clusterStage,
+            cluster_splits_json = :clusterSplitsJson,
+            rest_kind = :restKind,
+            rest_duration_sec = :restDurationSec,
+            rest_target_elapsed_ms = :restTargetElapsedMs,
+            rest_wall_deadline_ms = :restWallDeadlineMs
+        WHERE id = :sessionId
+        """
+    )
+    abstract suspend fun updateCursor(
+        sessionId: String,
+        status: SessionStatus,
+        lastActiveAt: Long,
+        activeBlockId: String?,
+        roundIndex: Int,
+        slotIndex: Int,
+        clusterStage: Int,
+        clusterSplitsJson: String?,
+        restKind: String?,
+        restDurationSec: Int?,
+        restTargetElapsedMs: Long?,
+        restWallDeadlineMs: Long?
+    )
+
+    @Query("UPDATE workout_sessions SET status = :status, finished_at = :finishedAt, last_active_at = :finishedAt WHERE id = :sessionId")
+    abstract suspend fun closeSession(sessionId: String, status: SessionStatus, finishedAt: Long)
+
+    /**
+     * 原子落盘：写组明细 + 回写缺省负重 + 推进状态机游标，三者在同一事务内提交。
+     * 任何一步失败都整体回滚，杜绝"组数写了但游标没动"的半截状态。
+     */
+    @Transaction
+    open suspend fun logSetAtomically(
+        set: LoggedSetEntity,
+        weightToRemember: Double?,
+        cursorSession: WorkoutSessionEntity
+    ): Boolean {
+        val inserted = insertSetIgnore(set)
+        if (inserted == -1L) return false
+        if (weightToRemember != null) {
+            updateLatestWeight(set.exerciseId, weightToRemember)
+        }
+        updateSession(cursorSession)
+        return true
+    }
+}

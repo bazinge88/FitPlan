@@ -1,0 +1,205 @@
+package com.suyi.fit.data
+
+import com.suyi.fit.data.dao.SessionExecutionDao
+import com.suyi.fit.data.entity.LoggedSetEntity
+import com.suyi.fit.data.entity.WorkoutSessionEntity
+import com.suyi.fit.domain.RestKind
+import com.suyi.fit.domain.SessionStatus
+import com.suyi.fit.domain.fsm.BlockProgress
+import com.suyi.fit.domain.fsm.ExecutionState
+import com.suyi.fit.domain.fsm.FsmEvent
+import com.suyi.fit.domain.fsm.RestState
+import com.suyi.fit.domain.fsm.SetDraft
+import com.suyi.fit.domain.fsm.Transition
+import com.suyi.fit.domain.fsm.WorkoutFsm
+import com.suyi.fit.platform.MonotonicClock
+import java.util.UUID
+import kotlinx.coroutines.flow.Flow
+
+/**
+ * 会话执行仓库：把纯状态机接到 Room 上。
+ * 每次打卡都是"组明细 + 缺省负重回写 + 游标推进"的单事务提交。
+ */
+class SessionRepository(
+    private val dao: SessionExecutionDao,
+    private val planRepository: PlanRepository,
+    private val clock: MonotonicClock
+) {
+
+    fun observeResumable(): Flow<WorkoutSessionEntity?> = dao.observeResumableSession()
+
+    suspend fun resumable(): WorkoutSessionEntity? = dao.resumableSession()
+
+    suspend fun session(sessionId: String): WorkoutSessionEntity? = dao.session(sessionId)
+
+    suspend fun newSession(dayId: String): ExecutionState? {
+        val day = planRepository.day(dayId) ?: return null
+        val now = clock.wallClockMs()
+        val state = ExecutionState(
+            sessionId = UUID.randomUUID().toString(),
+            dayId = day.id,
+            dayTitle = day.title,
+            startedAt = now,
+            status = SessionStatus.ACTIVE,
+            blocks = day.blocks
+        )
+        dao.insertSessionIgnore(state.toNewEntity(now))
+        return state
+    }
+
+    /** 冷启动恢复：游标 + 已落盘组数重建执行态。 */
+    suspend fun restore(): ExecutionState? {
+        val entity = dao.resumableSession() ?: return null
+        val day = planRepository.day(entity.dayIdSnapshot) ?: return null
+        val blocks = day.blocks
+        if (blocks.isEmpty()) return null
+        val sets = dao.setsForSession(entity.id)
+        val countsByBlock = sets.groupingBy { it.blockIdSnapshot }.eachCount()
+        val currentIndex = blocks.indexOfFirst { it.id == entity.activeBlockId }.let { if (it >= 0) it else 0 }
+        val progress = blocks.mapIndexed { index, block ->
+            val logged = countsByBlock[block.id] ?: 0
+            block.id to BlockProgress(
+                roundIndex = if (index == currentIndex) entity.activeRoundIndex else logged / block.slots.size.coerceAtLeast(1),
+                setsLogged = logged,
+                done = index < currentIndex
+            )
+        }.toMap()
+
+        val rest = entity.restTargetElapsedMs?.let { target ->
+            RestState(
+                kind = entity.restKind ?: RestKind.ROUND_REST,
+                durationSec = entity.restDurationSec ?: 90,
+                targetElapsedMs = target,
+                wallDeadlineMs = entity.restWallDeadlineMs ?: 0L
+            )
+        }
+
+        return ExecutionState(
+            sessionId = entity.id,
+            dayId = entity.dayIdSnapshot,
+            dayTitle = entity.dayTitleSnapshot,
+            startedAt = entity.startedAt,
+            status = if (entity.status == SessionStatus.PAUSED) SessionStatus.PAUSED else SessionStatus.ACTIVE,
+            blocks = blocks,
+            blockIndex = currentIndex,
+            roundIndex = entity.activeRoundIndex,
+            slotIndex = entity.activeSlotIndex,
+            clusterStage = entity.clusterStage,
+            clusterReps = entity.clusterSplitsJson
+                ?.split(',')
+                ?.mapNotNull { it.trim().toIntOrNull() }
+                ?: emptyList(),
+            progress = progress,
+            rest = rest
+        )
+    }
+
+    /** 应用一个动作：状态机算出新状态，然后按需原子落盘。 */
+    suspend fun handle(state: ExecutionState, action: WorkoutFsm.Action): Transition {
+        val transition = WorkoutFsm.apply(state, action)
+        if (transition.state == state && transition.draft == null) return transition
+
+        val now = clock.wallClockMs()
+        val cursor = cursorEntity(transition.state, now) ?: return transition
+        val draft = transition.draft
+        if (draft != null) {
+            dao.logSetAtomically(
+                set = draft.toEntity(state.sessionId, now),
+                weightToRemember = draft.weightKg,
+                cursorSession = cursor
+            )
+        } else {
+            dao.updateSession(cursor)
+        }
+
+        if (transition.state.status == SessionStatus.COMPLETED || transition.state.status == SessionStatus.ABORTED) {
+            val finished = transition.state.finishedAt ?: now
+            dao.closeSession(transition.state.sessionId, transition.state.status, finished)
+        }
+        return transition
+    }
+
+    suspend fun setsForSession(sessionId: String): List<LoggedSetEntity> = dao.setsForSession(sessionId)
+
+    suspend fun updateSet(set: LoggedSetEntity) = dao.updateSet(set)
+
+    suspend fun deleteSet(setId: String) = dao.deleteSet(setId)
+
+    /**
+     * 非线性跨日切换：
+     * - suspendCurrent = true：挂起当前会话（保留游标，可随时切回）
+     * - false：结束当前会话并开新的训练日
+     * 全过程幂等：切到当前日直接返回原状态，不产生幽灵会话。
+     */
+    suspend fun switchDay(current: ExecutionState?, newDayId: String, suspendCurrent: Boolean): ExecutionState? {
+        if (current != null && current.dayId == newDayId) return current
+        if (current != null) {
+            val now = clock.wallClockMs()
+            handle(current, if (suspendCurrent) WorkoutFsm.Action.Pause(now) else WorkoutFsm.Action.Abort(now))
+        }
+        // 切回一个已挂起的训练日：复用原会话，进度不丢、不产生重复会话
+        val resumable = dao.pausedSessionForDay(newDayId)
+        if (resumable != null) {
+            dao.updateSession(resumable.copy(status = SessionStatus.ACTIVE, lastActiveAt = clock.wallClockMs()))
+            return restore()
+        }
+        return newSession(newDayId)
+    }
+
+    private suspend fun cursorEntity(state: ExecutionState, lastActiveAt: Long): WorkoutSessionEntity? {
+        val existing = dao.session(state.sessionId) ?: return null
+        return existing.copy(
+            status = state.status,
+            lastActiveAt = lastActiveAt,
+            finishedAt = state.finishedAt ?: existing.finishedAt,
+            activeBlockId = state.currentBlock?.id,
+            activeRoundIndex = state.roundIndex,
+            activeSlotIndex = state.slotIndex,
+            clusterStage = state.clusterStage,
+            clusterSplitsJson = state.clusterReps.takeIf { it.isNotEmpty() }?.joinToString(","),
+            restKind = state.rest?.kind,
+            restDurationSec = state.rest?.durationSec,
+            restTargetElapsedMs = state.rest?.targetElapsedMs,
+            restWallDeadlineMs = state.rest?.wallDeadlineMs
+        )
+    }
+
+    private fun ExecutionState.toNewEntity(now: Long) = WorkoutSessionEntity(
+        id = sessionId,
+        dayIdSnapshot = dayId,
+        dayTitleSnapshot = dayTitle,
+        status = status,
+        startedAt = startedAt,
+        lastActiveAt = now,
+        finishedAt = null,
+        activeBlockId = currentBlock?.id,
+        activeRoundIndex = roundIndex,
+        activeSlotIndex = slotIndex
+    )
+
+    private fun SetDraft.toEntity(sessionId: String, now: Long) = LoggedSetEntity(
+        id = UUID.randomUUID().toString(),
+        sessionId = sessionId,
+        exerciseId = exerciseId,
+        exerciseNameSnapshot = exerciseName,
+        blockIdSnapshot = blockId,
+        blockLabelSnapshot = blockLabel,
+        blockTypeSnapshot = blockType,
+        primaryMetricSnapshot = metric,
+        lateralitySnapshot = laterality,
+        roundIndex = roundIndex,
+        isClusterSet = isClusterSet,
+        clusterSplitsDone = clusterSplitsDone,
+        actualWeightKg = weightKg,
+        actualReps = reps,
+        actualDurationSec = durationSec,
+        actualDistanceMeters = distanceMeters,
+        isWarmup = false,
+        completedAt = now
+    )
+
+    companion object {
+        fun eventOf(transition: Transition): FsmEvent? = transition.event
+    }
+}
+
