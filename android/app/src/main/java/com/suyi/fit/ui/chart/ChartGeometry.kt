@@ -51,5 +51,14 @@ object ChartGeometry {
         return (ratio * (count - 1)).roundToInt().coerceIn(0, count - 1)
     }
 
+    fun formatDateAxis(isoDate: String): String {
+        val parts = isoDate.split('-')
+        return if (parts.size == 3 && parts[1].isNotEmpty() && parts[2].isNotEmpty()) {
+            parts[1] + "." + parts[2]
+        } else {
+            isoDate.takeLast(5)
+        }
+    }
+
     const val BOTTOM_PADDING = 26f
 }

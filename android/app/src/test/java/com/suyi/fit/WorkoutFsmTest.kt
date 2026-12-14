@@ -235,5 +235,108 @@ class WorkoutFsmTest {
         val extended = rest.extend(15, 1_000L, 1_700_000_000_000L)
         assertEquals(105, extended.durationSec)
         assertEquals(105_000L, extended.remainingMs(1_000L, 1_700_000_000_000L))
+
+        // 重启后（elapsedNow 归零）点 +15s：targetElapsedMs 必须留在单调时钟域，绝不能写入墙钟值
+        val postReboot = rest.extend(15, 0L, 1_700_000_061_000L)
+        assertEquals(44_000L, postReboot.targetElapsedMs)
+        assertEquals(44_000L, postReboot.remainingMs(0L, 1_700_000_061_000L))
+        assertEquals(34_000L, postReboot.remainingMs(10_000L, 1_700_000_071_000L))
+    }
+
+    @Test
+    fun nonLinearJumpCompletingLastBlockLoopsBackToUnfinishedBlock() {
+        var state = initialState(trisetDay())
+        // 跳过 A 组先练最后一块 B 组（3 轮 × 2 槽 = 6 组）
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.JumpToBlock("block_b")).state
+        assertEquals("block_b", state.currentBlock?.id)
+
+        repeat(6) {
+            state = complete(state, elapsed = 10_000L + it * 1_000L).state
+        }
+        // B 组练完，但 A 组未完成 → 决不能提前结束会话，应自动回到 A 组
+        assertEquals(SessionStatus.ACTIVE, state.status)
+        assertEquals("block_a", state.currentBlock?.id)
+        assertTrue(state.progress["block_b"]?.done == true)
+        assertFalse(state.progress["block_a"]?.done == true)
+
+        // 练完 A 组 3 轮后选择结束本块 → 此时全部块完成，会话才真正 COMPLETED
+        repeat(9) { state = complete(state, elapsed = 30_000L + it * 1_000L).state }
+        assertTrue(state.pendingOptionalRound)
+        val finished = WorkoutFsm.apply(state, WorkoutFsm.Action.FinishBlockNow(50_000L, 50_000L))
+        assertEquals(SessionStatus.COMPLETED, finished.state.status)
+        assertEquals(FsmEvent.SessionFinished, finished.event)
+    }
+
+    @Test
+    fun jumpingMidTrisetPreservesSlotIndexOnReturn() {
+        var state = initialState(trisetDay())
+        // A 组第 1 轮做完 A1、A2，停在 A3（slotIndex = 2）
+        repeat(2) { state = complete(state, elapsed = 10_000L + it * 1_000L).state }
+        assertEquals(2, state.slotIndex)
+
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.JumpToBlock("block_b")).state
+        assertEquals(0, state.slotIndex)
+
+        state = WorkoutFsm.apply(state, WorkoutFsm.Action.JumpToBlock("block_a")).state
+        assertEquals(0, state.roundIndex)
+        assertEquals(2, state.slotIndex) // 回到精确槽位 A3
+    }
+
+    @Test
+    fun optionalRoundStartsRestImmediatelyAndKeepsRestOnAddExtraRound() {
+        var state = initialState(trisetDay())
+        var lastEvent: FsmEvent? = null
+        repeat(9) {
+            val t = complete(state, elapsed = 10_000L + it * 1_000L)
+            state = t.state
+            lastEvent = t.event
+        }
+        assertTrue(state.pendingOptionalRound)
+        assertNotNull(state.rest)
+        assertEquals(RestKind.ROUND_REST, state.rest?.kind)
+        assertEquals(FsmEvent.RestStarted, lastEvent)
+
+        val added = WorkoutFsm.apply(state, WorkoutFsm.Action.AddExtraRound).state
+        assertFalse(added.pendingOptionalRound)
+        assertNotNull(added.rest)
+    }
+
+    @Test
+    fun warmupSetDoesNotAdvanceCursorOrProgress() {
+        val state = initialState(trisetDay())
+        val transition = WorkoutFsm.apply(
+            state,
+            WorkoutFsm.Action.CompleteSet(
+                weightKg = 5.0,
+                reps = 12,
+                durationSec = null,
+                distanceMeters = null,
+                elapsedNow = 10_000L,
+                wallNow = 10_000L,
+                isWarmup = true
+            )
+        )
+        assertNotNull(transition.draft)
+        assertTrue(transition.draft!!.isWarmup)
+        assertEquals(state, transition.state) // 游标、进度、休息全不动
+    }
+
+    @Test
+    fun asymmetricClusterRecordsActualCompletedSplits() {
+        val asymBlock = listOf(
+            PlanBlock(
+                id = "b_asym",
+                type = BlockType.STRAIGHT,
+                roundsMin = 2,
+                roundsMax = 2,
+                restAfterRoundSec = 90,
+                slots = listOf(slot("c1", "1", "ex_c", cluster = "5+3", intra = 15))
+            )
+        )
+        var state = initialState(asymBlock)
+        state = complete(state, reps = 5, elapsed = 10_000L).state
+        val second = complete(state, reps = 2, elapsed = 25_000L)
+        assertEquals(7, second.draft?.reps)
+        assertEquals("5+2", second.draft?.clusterSplitsDone)
     }
 }

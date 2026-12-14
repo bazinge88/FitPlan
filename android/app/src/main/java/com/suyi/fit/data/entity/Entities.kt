@@ -124,7 +124,11 @@ data class WorkoutSessionEntity(
     /** 单调时钟目标：SystemClock.elapsedRealtime() 基准，息屏/后台不漂移。 */
     @ColumnInfo(name = "rest_target_elapsed_ms") val restTargetElapsedMs: Long? = null,
     /** 墙钟兜底：进程被杀且设备重启后 elapsedRealtime 归零时使用。 */
-    @ColumnInfo(name = "rest_wall_deadline_ms") val restWallDeadlineMs: Long? = null
+    @ColumnInfo(name = "rest_wall_deadline_ms") val restWallDeadlineMs: Long? = null,
+    /** v2 新增：是否处于弹性加轮待确认态，进程被杀恢复不丢失。 */
+    @ColumnInfo(name = "pending_optional_round", defaultValue = "0") val pendingOptionalRound: Boolean = false,
+    /** v2 新增：已完成块 ID 列表（逗号分隔），支撑非线性跳块后的准确冷启动恢复。 */
+    @ColumnInfo(name = "completed_block_ids") val completedBlockIds: String? = null
 )
 
 @Entity(

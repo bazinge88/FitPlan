@@ -11,9 +11,14 @@ import com.suyi.fit.domain.SessionTimelineRow
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -37,13 +42,41 @@ data class HistoryUiState(
     val message: String? = null
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class HistoryViewModel(private val container: AppContainer) : ViewModel() {
 
     private val _state = MutableStateFlow(HistoryUiState())
     val state: StateFlow<HistoryUiState> = _state.asStateFlow()
 
     init {
-        refresh()
+        viewModelScope.launch {
+            _state.map { it.month }
+                .distinctUntilChanged()
+                .flatMapLatest { month ->
+                    val start = month.atDay(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                    val end = month.plusMonths(1).atDay(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() - 1
+                    container.telemetryRepository.observeCalendar(start, end)
+                }
+                .collect { calendar ->
+                    _state.update { it.copy(loading = false, calendar = calendar) }
+                }
+        }
+        viewModelScope.launch {
+            container.telemetryRepository.observeTimeline(300).collect { timeline ->
+                _state.update { it.copy(loading = false, timeline = timeline) }
+            }
+        }
+        viewModelScope.launch {
+            _state.map { it.expandedSessionId }
+                .distinctUntilChanged()
+                .flatMapLatest { sessionId ->
+                    if (sessionId == null) flowOf(emptyList())
+                    else container.telemetryRepository.observeSetsForSession(sessionId)
+                }
+                .collect { sets ->
+                    _state.update { it.copy(expandedSets = sets) }
+                }
+        }
     }
 
     fun refresh() {
@@ -59,7 +92,6 @@ class HistoryViewModel(private val container: AppContainer) : ViewModel() {
 
     fun shiftMonth(delta: Long) {
         _state.update { it.copy(month = it.month.plusMonths(delta), selectedDay = null) }
-        refresh()
     }
 
     fun selectDay(day: String?) {
@@ -67,14 +99,12 @@ class HistoryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun toggleSession(sessionId: String) {
-        viewModelScope.launch {
-            val current = _state.value
+        _state.update { current ->
             if (current.expandedSessionId == sessionId) {
-                _state.update { it.copy(expandedSessionId = null, expandedSets = emptyList()) }
-                return@launch
+                current.copy(expandedSessionId = null, expandedSets = emptyList())
+            } else {
+                current.copy(expandedSessionId = sessionId)
             }
-            val sets = container.telemetryRepository.setsForSession(sessionId)
-            _state.update { it.copy(expandedSessionId = sessionId, expandedSets = sets) }
         }
     }
 
@@ -99,8 +129,6 @@ class HistoryViewModel(private val container: AppContainer) : ViewModel() {
                 )
             )
             _state.update { it.copy(editingSet = null, message = "已修正，历史快照同步更新") }
-            reloadExpanded()
-            refresh()
         }
     }
 
@@ -108,8 +136,6 @@ class HistoryViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             container.sessionRepository.deleteSet(set.id)
             _state.update { it.copy(editingSet = null, message = "已删除该组") }
-            reloadExpanded()
-            refresh()
         }
     }
 
@@ -133,12 +159,6 @@ class HistoryViewModel(private val container: AppContainer) : ViewModel() {
     fun closeTrend() = _state.update { it.copy(trend = null) }
 
     fun consumeMessage() = _state.update { it.copy(message = null) }
-
-    private suspend fun reloadExpanded() {
-        val id = _state.value.expandedSessionId ?: return
-        val sets = container.telemetryRepository.setsForSession(id)
-        _state.update { it.copy(expandedSets = sets) }
-    }
 
     companion object {
         fun todayKey(): String = LocalDate.now().toString()

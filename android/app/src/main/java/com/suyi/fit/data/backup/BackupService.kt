@@ -32,7 +32,7 @@ class BackupService(
     suspend fun exportJson(): String = withContext(Dispatchers.IO) {
         val planDao = database.workoutPlanDao()
         val sessionDao = database.sessionExecutionDao()
-        val days = planDao.allDays().map { it.day }
+        val days = planDao.allDaysIncludingArchived()
         val blocks = planDao.allBlocks()
         val slots = planDao.allSlots()
         val exercises = planDao.allExercises()
@@ -55,23 +55,23 @@ class BackupService(
         Json.write(root)
     }
 
-    suspend fun importJson(text: String): ImportReport {
+    suspend fun importJson(text: String, overwriteTemplates: Boolean = true): ImportReport {
         if (text.length > Invariants.MAX_IMPORT_BYTES) {
             return ImportReport.failure("备份文件超过 16MB 上限")
         }
         val root = Json.parse(text)?.asObject() ?: return ImportReport.failure("不是合法 JSON")
         return when (root.string("format")) {
-            FORMAT_V2 -> importV2(root)
+            FORMAT_V2 -> importV2(root, overwriteTemplates)
             "fit-export" -> legacyImporter.import(text)
             else -> ImportReport.failure("无法识别的备份格式")
         }
     }
 
-    private suspend fun importV2(root: JsonValue.Obj): ImportReport {
+    private suspend fun importV2(root: JsonValue.Obj, overwriteTemplates: Boolean): ImportReport {
         var sessions = 0
         var sets = 0
         var duplicates = 0
-        var custom = 0
+        var templatesTouched = 0
         database.withTransaction {
             val planDao = database.workoutPlanDao()
             val sessionDao = database.sessionExecutionDao()
@@ -80,73 +80,71 @@ class BackupService(
             for (value in template?.array("exercises").orEmpty()) {
                 val obj = value.asObject() ?: continue
                 val id = obj.string("id") ?: continue
-                planDao.insertExercise(
-                    ExerciseMasterEntity(
-                        id = id,
-                        name = obj.string("name") ?: continue,
-                        primaryMetric = metricOf(obj.string("primaryMetric")),
-                        laterality = lateralityOf(obj.string("laterality")),
-                        unitSuffix = obj.string("unitSuffix"),
-                        latestWeightKg = obj.double("latestWeightKg")
-                    )
+                val entity = ExerciseMasterEntity(
+                    id = id,
+                    name = obj.string("name") ?: continue,
+                    primaryMetric = metricOf(obj.string("primaryMetric")),
+                    laterality = lateralityOf(obj.string("laterality")),
+                    unitSuffix = obj.string("unitSuffix"),
+                    latestWeightKg = obj.double("latestWeightKg"),
+                    isArchived = obj.bool("isArchived") ?: false
                 )
+                if (overwriteTemplates) planDao.upsertExercise(entity) else planDao.insertExercise(entity)
+                templatesTouched++
             }
             for (value in template?.array("days").orEmpty()) {
                 val obj = value.asObject() ?: continue
                 val id = obj.string("id") ?: continue
-                planDao.insertDay(
-                    WorkoutDayEntity(
-                        id = id,
-                        title = obj.string("title") ?: "训练日",
-                        subtitle = obj.string("subtitle") ?: "",
-                        sortOrder = obj.int("sortOrder") ?: 0
-                    )
+                val entity = WorkoutDayEntity(
+                    id = id,
+                    title = obj.string("title") ?: "训练日",
+                    subtitle = obj.string("subtitle") ?: "",
+                    sortOrder = obj.int("sortOrder") ?: 0,
+                    isArchived = obj.bool("isArchived") ?: false
                 )
+                if (overwriteTemplates) planDao.upsertDay(entity) else planDao.insertDay(entity)
+                templatesTouched++
             }
             for (value in template?.array("blocks").orEmpty()) {
                 val obj = value.asObject() ?: continue
                 val id = obj.string("id") ?: continue
                 val dayId = obj.string("dayId") ?: continue
-                planDao.insertBlocks(
-                    listOf(
-                        WorkoutBlockEntity(
-                            id = id,
-                            dayId = dayId,
-                            blockType = blockTypeOf(obj.string("blockType")),
-                            targetRoundsMin = obj.int("targetRoundsMin") ?: 1,
-                            targetRoundsMax = obj.int("targetRoundsMax") ?: 1,
-                            restAfterRoundSec = obj.int("restAfterRoundSec") ?: 90,
-                            sortOrder = obj.int("sortOrder") ?: 0
-                        )
-                    )
+                val entity = WorkoutBlockEntity(
+                    id = id,
+                    dayId = dayId,
+                    blockType = blockTypeOf(obj.string("blockType")),
+                    targetRoundsMin = obj.int("targetRoundsMin") ?: 1,
+                    targetRoundsMax = obj.int("targetRoundsMax") ?: 1,
+                    restAfterRoundSec = obj.int("restAfterRoundSec") ?: 90,
+                    sortOrder = obj.int("sortOrder") ?: 0
                 )
+                if (overwriteTemplates) planDao.upsertBlock(entity) else planDao.insertBlocks(listOf(entity))
+                templatesTouched++
             }
             for (value in template?.array("slots").orEmpty()) {
                 val obj = value.asObject() ?: continue
                 val id = obj.string("id") ?: continue
                 val blockId = obj.string("blockId") ?: continue
                 val exerciseId = obj.string("exerciseId") ?: continue
-                planDao.insertSlots(
-                    listOf(
-                        BlockExerciseEntity(
-                            id = id,
-                            blockId = blockId,
-                            exerciseId = exerciseId,
-                            code = obj.string("code") ?: "?",
-                            targetWeightKg = obj.double("targetWeightKg"),
-                            targetRepsMin = obj.int("targetRepsMin"),
-                            targetRepsMax = obj.int("targetRepsMax"),
-                            clusterPattern = obj.string("clusterPattern"),
-                            intraSetRestSec = obj.int("intraSetRestSec"),
-                            targetDurationSecMin = obj.int("targetDurationSecMin"),
-                            targetDurationSecMax = obj.int("targetDurationSecMax"),
-                            targetDistanceMeters = obj.double("targetDistanceMeters"),
-                            cueText = obj.string("cueText"),
-                            finalSetCueText = obj.string("finalSetCueText"),
-                            sortOrder = obj.int("sortOrder") ?: 0
-                        )
-                    )
+                val entity = BlockExerciseEntity(
+                    id = id,
+                    blockId = blockId,
+                    exerciseId = exerciseId,
+                    code = obj.string("code") ?: "?",
+                    targetWeightKg = obj.double("targetWeightKg"),
+                    targetRepsMin = obj.int("targetRepsMin"),
+                    targetRepsMax = obj.int("targetRepsMax"),
+                    clusterPattern = obj.string("clusterPattern"),
+                    intraSetRestSec = obj.int("intraSetRestSec"),
+                    targetDurationSecMin = obj.int("targetDurationSecMin"),
+                    targetDurationSecMax = obj.int("targetDurationSecMax"),
+                    targetDistanceMeters = obj.double("targetDistanceMeters"),
+                    cueText = obj.string("cueText"),
+                    finalSetCueText = obj.string("finalSetCueText"),
+                    sortOrder = obj.int("sortOrder") ?: 0
                 )
+                if (overwriteTemplates) planDao.upsertSlot(entity) else planDao.insertSlots(listOf(entity))
+                templatesTouched++
             }
 
             for (value in root.array("sessions")) {
@@ -199,10 +197,10 @@ class BackupService(
                 if (sessionDao.insertSetIgnore(logged) != -1L) sets++
             }
         }
-        if (sessions == 0 && duplicates == 0 && sets == 0) {
-            return ImportReport.failure("备份中没有可恢复的训练数据")
+        if (sessions == 0 && duplicates == 0 && sets == 0 && templatesTouched == 0) {
+            return ImportReport.failure("备份中没有可恢复的数据")
         }
-        return ImportReport(sessions, sets, duplicates, custom)
+        return ImportReport(sessions, sets, duplicates, 0)
     }
 
     suspend fun exportTo(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
@@ -214,7 +212,7 @@ class BackupService(
         }
     }
 
-    suspend fun importFrom(uri: Uri): ImportReport = withContext(Dispatchers.IO) {
+    suspend fun importFrom(uri: Uri, overwriteTemplates: Boolean = true): ImportReport = withContext(Dispatchers.IO) {
         val text = runCatching {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 val buffer = ByteArray(64 * 1024)
@@ -231,7 +229,7 @@ class BackupService(
             }
         }.getOrNull() ?: return@withContext ImportReport.failure("读取备份文件失败")
 
-        importJson(text ?: return@withContext ImportReport.failure("备份文件超过 16MB 上限"))
+        importJson(text ?: return@withContext ImportReport.failure("备份文件超过 16MB 上限"), overwriteTemplates)
     }
 
     fun suggestedFileName(prefix: String): String =
@@ -243,7 +241,8 @@ class BackupService(
         "id" to Json.str(day.id),
         "title" to Json.str(day.title),
         "subtitle" to Json.str(day.subtitle),
-        "sortOrder" to Json.int(day.sortOrder)
+        "sortOrder" to Json.int(day.sortOrder),
+        "isArchived" to Json.bool(day.isArchived)
     )
 
     private fun blockJson(block: WorkoutBlockEntity) = Json.obj(
@@ -280,7 +279,8 @@ class BackupService(
         "primaryMetric" to Json.str(exercise.primaryMetric.name),
         "laterality" to Json.str(exercise.laterality.name),
         "unitSuffix" to Json.str(exercise.unitSuffix),
-        "latestWeightKg" to Json.num(exercise.latestWeightKg)
+        "latestWeightKg" to Json.num(exercise.latestWeightKg),
+        "isArchived" to Json.bool(exercise.isArchived)
     )
 
     private fun sessionJson(session: WorkoutSessionEntity) = Json.obj(

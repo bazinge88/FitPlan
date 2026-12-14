@@ -78,7 +78,7 @@ fun TemplateEditSheet(
                 Hairline()
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    NumericText(text = block.slots.first().code, size = 13, color = FitColors.Signal)
+                    NumericText(text = block.slots.firstOrNull()?.code ?: "—", size = 13, color = FitColors.Signal)
                     Spacer(Modifier.width(8.dp))
                     MicroLabel(block.typeLabel)
                     Spacer(Modifier.weight(1f))

@@ -38,6 +38,11 @@ android {
         unitTests.isIncludeAndroidResources = true
     }
 
+    sourceSets {
+        // 供 Robolectric 单测中的 MigrationTestHelper 读取 Room schema JSON（仅 debug，不打进 release 包）
+        getByName("debug").assets.directories.add("$projectDir/schemas")
+    }
+
     packaging {
         resources.excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
     }

@@ -54,4 +54,11 @@ class ChartGeometryTest {
         val middle = ChartGeometry.nearestIndex(180f, 360f, 100)
         assertTrue(middle in 0..99)
     }
+
+    @Test
+    fun formatDateAxisExtractsMonthAndDay() {
+        assertEquals("12.14", ChartGeometry.formatDateAxis("2026-12-14"))
+        assertEquals("01.05", ChartGeometry.formatDateAxis("2026-01-05"))
+        assertEquals("12.14", ChartGeometry.formatDateAxis("12.14"))
+    }
 }

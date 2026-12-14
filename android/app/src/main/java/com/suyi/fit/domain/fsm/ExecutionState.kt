@@ -25,19 +25,22 @@ data class RestState(
     }
 
     fun extend(deltaSec: Int, elapsedNow: Long, wallNow: Long): RestState {
-        val base = if (targetElapsedMs - elapsedNow <= durationSec * 1_000L) targetElapsedMs else wallDeadlineMs
-        val deltaMs = deltaSec * 1_000L
+        val newDurationSec = (durationSec + deltaSec).coerceIn(5, 900)
+        val remaining = remainingMs(elapsedNow, wallNow)
+        val newRemaining = (remaining + deltaSec * 1_000L).coerceIn(0L, newDurationSec * 1_000L)
         return copy(
-            durationSec = (durationSec + deltaSec).coerceIn(5, 900),
-            targetElapsedMs = base + deltaMs,
-            wallDeadlineMs = wallDeadlineMs + deltaMs
+            durationSec = newDurationSec,
+            targetElapsedMs = elapsedNow + newRemaining,
+            wallDeadlineMs = wallNow + newRemaining
         )
     }
 }
 
 data class BlockProgress(
     val roundIndex: Int = 0,
+    val slotIndex: Int = 0,
     val setsLogged: Int = 0,
+    val pendingOptionalRound: Boolean = false,
     val done: Boolean = false
 )
 
@@ -98,7 +101,8 @@ data class SetDraft(
     val weightKg: Double?,
     val reps: Int?,
     val durationSec: Int?,
-    val distanceMeters: Double?
+    val distanceMeters: Double?,
+    val isWarmup: Boolean = false
 )
 
 sealed interface FsmEvent {

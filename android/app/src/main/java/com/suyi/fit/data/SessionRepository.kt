@@ -34,6 +34,7 @@ class SessionRepository(
 
     suspend fun newSession(dayId: String): ExecutionState? {
         val day = planRepository.day(dayId) ?: return null
+        val firstBlockIndex = day.blocks.indexOfFirst { it.slots.isNotEmpty() }.takeIf { it >= 0 } ?: return null
         val now = clock.wallClockMs()
         val state = ExecutionState(
             sessionId = UUID.randomUUID().toString(),
@@ -41,27 +42,62 @@ class SessionRepository(
             dayTitle = day.title,
             startedAt = now,
             status = SessionStatus.ACTIVE,
-            blocks = day.blocks
+            blocks = day.blocks,
+            blockIndex = firstBlockIndex
         )
         dao.insertSessionIgnore(state.toNewEntity(now))
         return state
     }
 
-    /** 冷启动恢复：游标 + 已落盘组数重建执行态。 */
+    /** 冷启动恢复：游标 + 已落盘组数 + 已完成块集合重建执行态。 */
     suspend fun restore(): ExecutionState? {
         val entity = dao.resumableSession() ?: return null
         val day = planRepository.day(entity.dayIdSnapshot) ?: return null
         val blocks = day.blocks
-        if (blocks.isEmpty()) return null
-        val sets = dao.setsForSession(entity.id)
-        val countsByBlock = sets.groupingBy { it.blockIdSnapshot }.eachCount()
-        val currentIndex = blocks.indexOfFirst { it.id == entity.activeBlockId }.let { if (it >= 0) it else 0 }
+        if (blocks.isEmpty() || blocks.all { it.slots.isEmpty() }) return null
+        val workingSets = dao.setsForSession(entity.id).filter { !it.isWarmup }
+        val countsByBlock = workingSets.groupingBy { it.blockIdSnapshot }.eachCount()
+        val completedIds = entity.completedBlockIds
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+        val currentIndex = blocks.indexOfFirst { it.id == entity.activeBlockId && it.slots.isNotEmpty() }
+            .takeIf { it >= 0 }
+            ?: blocks.indexOfFirst { it.slots.isNotEmpty() }
+            .coerceAtLeast(0)
+        val currentBlock = blocks[currentIndex]
+        val safeRound = entity.activeRoundIndex.coerceIn(0, (currentBlock.roundsMax - 1).coerceAtLeast(0))
+        val safeSlot = entity.activeSlotIndex.coerceIn(0, (currentBlock.slots.size - 1).coerceAtLeast(0))
+
         val progress = blocks.mapIndexed { index, block ->
             val logged = countsByBlock[block.id] ?: 0
+            val slotCount = block.slots.size.coerceAtLeast(1)
+            val inferredDone = block.slots.isNotEmpty() && logged >= slotCount * block.roundsMax
+            val isDone = block.id in completedIds || inferredDone
+            val roundIdx = if (index == currentIndex) {
+                safeRound
+            } else {
+                (logged / slotCount).coerceIn(0, (block.roundsMax - 1).coerceAtLeast(0))
+            }
+            val slotIdx = if (index == currentIndex) {
+                safeSlot
+            } else {
+                (logged % slotCount).coerceIn(0, (block.slots.size - 1).coerceAtLeast(0))
+            }
+            val pendingOpt = if (index == currentIndex) {
+                entity.pendingOptionalRound
+            } else {
+                !isDone && block.roundsMax > block.roundsMin &&
+                    logged > 0 && logged % slotCount == 0 && (logged / slotCount) >= block.roundsMin
+            }
             block.id to BlockProgress(
-                roundIndex = if (index == currentIndex) entity.activeRoundIndex else logged / block.slots.size.coerceAtLeast(1),
+                roundIndex = roundIdx,
+                slotIndex = slotIdx,
                 setsLogged = logged,
-                done = index < currentIndex
+                pendingOptionalRound = pendingOpt,
+                done = isDone
             )
         }.toMap()
 
@@ -82,14 +118,15 @@ class SessionRepository(
             status = if (entity.status == SessionStatus.PAUSED) SessionStatus.PAUSED else SessionStatus.ACTIVE,
             blocks = blocks,
             blockIndex = currentIndex,
-            roundIndex = entity.activeRoundIndex,
-            slotIndex = entity.activeSlotIndex,
+            roundIndex = safeRound,
+            slotIndex = safeSlot,
             clusterStage = entity.clusterStage,
             clusterReps = entity.clusterSplitsJson
                 ?.split(',')
                 ?.mapNotNull { it.trim().toIntOrNull() }
                 ?: emptyList(),
             progress = progress,
+            pendingOptionalRound = entity.pendingOptionalRound,
             rest = rest
         )
     }
@@ -105,7 +142,7 @@ class SessionRepository(
         if (draft != null) {
             dao.logSetAtomically(
                 set = draft.toEntity(state.sessionId, now),
-                weightToRemember = draft.weightKg,
+                weightToRemember = if (draft.isWarmup) null else draft.weightKg,
                 cursorSession = cursor
             )
         } else {
@@ -148,6 +185,11 @@ class SessionRepository(
 
     private suspend fun cursorEntity(state: ExecutionState, lastActiveAt: Long): WorkoutSessionEntity? {
         val existing = dao.session(state.sessionId) ?: return null
+        val completedIds = state.progress.entries
+            .filter { it.value.done }
+            .map { it.key }
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString(",")
         return existing.copy(
             status = state.status,
             lastActiveAt = lastActiveAt,
@@ -160,7 +202,9 @@ class SessionRepository(
             restKind = state.rest?.kind,
             restDurationSec = state.rest?.durationSec,
             restTargetElapsedMs = state.rest?.targetElapsedMs,
-            restWallDeadlineMs = state.rest?.wallDeadlineMs
+            restWallDeadlineMs = state.rest?.wallDeadlineMs,
+            pendingOptionalRound = state.pendingOptionalRound,
+            completedBlockIds = completedIds
         )
     }
 
@@ -194,7 +238,7 @@ class SessionRepository(
         actualReps = reps,
         actualDurationSec = durationSec,
         actualDistanceMeters = distanceMeters,
-        isWarmup = false,
+        isWarmup = isWarmup,
         completedAt = now
     )
 

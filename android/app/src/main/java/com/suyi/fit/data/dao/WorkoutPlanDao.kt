@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import com.suyi.fit.data.entity.BlockExerciseEntity
 import com.suyi.fit.data.entity.ExerciseMasterEntity
 import com.suyi.fit.data.entity.WorkoutBlockEntity
@@ -28,6 +29,9 @@ interface WorkoutPlanDao {
     @Transaction
     @Query("SELECT * FROM workout_days WHERE is_archived = 0 ORDER BY sort_order ASC")
     suspend fun allDays(): List<DayWithBlocks>
+
+    @Query("SELECT * FROM workout_days ORDER BY sort_order ASC")
+    suspend fun allDaysIncludingArchived(): List<WorkoutDayEntity>
 
     @Transaction
     @Query("SELECT * FROM workout_blocks WHERE day_id = :dayId ORDER BY sort_order ASC")
@@ -80,6 +84,19 @@ interface WorkoutPlanDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertExercise(exercise: ExerciseMasterEntity): Long
+
+    /** 使用 @Upsert（ON CONFLICT DO UPDATE）而非 REPLACE，避免触发父表外键 ON DELETE CASCADE。 */
+    @Upsert
+    suspend fun upsertDay(day: WorkoutDayEntity)
+
+    @Upsert
+    suspend fun upsertBlock(block: WorkoutBlockEntity)
+
+    @Upsert
+    suspend fun upsertExercise(exercise: ExerciseMasterEntity)
+
+    @Upsert
+    suspend fun upsertSlot(slot: BlockExerciseEntity)
 
     @Update
     suspend fun updateDay(day: WorkoutDayEntity)

@@ -10,6 +10,7 @@ import com.suyi.fit.data.seed.V2DatabaseSeeder
 import com.suyi.fit.domain.SessionStatus
 import com.suyi.fit.domain.fsm.WorkoutFsm
 import com.suyi.fit.platform.FakeMonotonicClock
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -164,5 +165,61 @@ class SessionExecutionTest {
         assertEquals(totalSets, timeline.first().setCount)
         assertEquals(state.setsPlanned, totalSets)
         assertNotNull(timeline.first().finishedAt)
+    }
+
+    @Test
+    fun coldStartRestoresPendingOptionalRoundAndNonLinearDoneFlags() = runTest {
+        var state = repository.newSession("v2_day_1")!!
+        // Day 1: block_a (3-4 轮 × 3 槽), block_b (3 轮 × 2 槽)
+        // 先跳到 block_b 并完成 1 轮（2 组），再跳回 block_a 做完 3 轮（9 组）进入 pendingOptionalRound
+        state = repository.handle(state, WorkoutFsm.Action.JumpToBlock("v2_day_1_block_b")).state
+        repeat(6) {
+            clock.advance(1_000L)
+            state = repository.handle(
+                state,
+                WorkoutFsm.Action.CompleteSet(10.0, 8, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs())
+            ).state
+        }
+        // block_b 完成，应自动切到未完成的 block_a
+        assertEquals("v2_day_1_block_a", state.currentBlock?.id)
+        assertTrue(state.progress["v2_day_1_block_b"]?.done == true)
+
+        // 完成 block_a 3 轮（9 组）进入弹性加轮选择态
+        repeat(9) {
+            clock.advance(1_000L)
+            state = repository.handle(
+                state,
+                WorkoutFsm.Action.CompleteSet(15.0, 8, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs())
+            ).state
+        }
+        assertTrue(state.pendingOptionalRound)
+
+        // 模拟进程被杀重启恢复
+        val restored = repository.restore()!!
+        assertTrue(restored.pendingOptionalRound)
+        assertEquals("v2_day_1_block_a", restored.currentBlock?.id)
+        assertTrue(restored.progress["v2_day_1_block_b"]?.done == true)
+        assertFalse(restored.progress["v2_day_1_block_a"]?.done == true)
+    }
+
+    @Test
+    fun historyFlowReflectsCompletedSessionImmediately() = runTest {
+        assertTrue(database.telemetryAndHistoryDao().observeTimeline(10).first().isEmpty())
+
+        var state = repository.newSession("v2_day_2")!!
+        state = repository.handle(
+            state,
+            WorkoutFsm.Action.CompleteSet(20.0, 8, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs(), isWarmup = true)
+        ).state
+        state = repository.handle(
+            state,
+            WorkoutFsm.Action.Abort(clock.wallClockMs())
+        ).state
+
+        val emitted = database.telemetryAndHistoryDao().observeTimeline(10).first()
+        assertEquals(1, emitted.size)
+        // 热身组不计入工作容量与正式组数
+        assertEquals(0, emitted.first().setCount)
+        assertEquals(0.0, emitted.first().volumeKg, 1e-6)
     }
 }

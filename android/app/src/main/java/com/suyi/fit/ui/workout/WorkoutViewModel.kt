@@ -200,7 +200,14 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
                 current,
                 WorkoutFsm.Action.FinishBlockNow(clock.elapsedRealtimeMs(), clock.wallClockMs())
             )
-            _state.update { it.copy(execution = transition.state) }
+            val finished = transition.event is FsmEvent.SessionFinished
+            _state.update {
+                it.copy(
+                    execution = if (finished) null else transition.state,
+                    message = if (finished) "训练完成，已写入历史" else null
+                )
+            }
+            if (finished) container.haptics.confirm() else container.haptics.tick()
         }
     }
 

@@ -60,7 +60,8 @@ fun HistoryScreen(vm: HistoryViewModel, haptics: Haptics) {
         } ?: ui.timeline
     }
 
-    Column(Modifier.fillMaxSize().background(FitColors.Black).padding(horizontal = 16.dp)) {
+    Box(Modifier.fillMaxSize().background(FitColors.Black)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Spacer(Modifier.height(12.dp))
         Text(
             text = "历史 / 曲线",
@@ -103,6 +104,25 @@ fun HistoryScreen(vm: HistoryViewModel, haptics: Haptics) {
         }
     }
 
+        ui.message?.let { message ->
+            LaunchedEffect(message) {
+                kotlinx.coroutines.delay(2400L)
+                vm.consumeMessage()
+            }
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(16.dp)
+                    .background(FitColors.SurfaceHigh, RoundedCornerShape(2.dp))
+                    .clickable { vm.consumeMessage() }
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Text(message, style = numericStyle(13), color = FitColors.TextPrimary)
+            }
+        }
+    }
+
     ui.editingSet?.let { set ->
         SetEditSheet(
             set = set,
@@ -114,22 +134,6 @@ fun HistoryScreen(vm: HistoryViewModel, haptics: Haptics) {
 
     ui.trend?.let { trend ->
         ModalBottomSheetTrend(trend = trend, haptics = haptics, onDismiss = vm::closeTrend)
-    }
-
-    ui.message?.let { message ->
-        LaunchedEffect(message) {
-            kotlinx.coroutines.delay(2400L)
-            vm.consumeMessage()
-        }
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-                .background(FitColors.SurfaceHigh, RoundedCornerShape(2.dp))
-                .padding(12.dp)
-        ) {
-            Text(message, style = numericStyle(13), color = FitColors.TextPrimary)
-        }
     }
 }
 

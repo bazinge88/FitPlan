@@ -299,11 +299,11 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawChart(
         drawCircle(color = FitColors.Black, radius = 2f, center = Offset(x, y))
     }
 
-    // X 轴首尾日期
-    val firstLabel = textMeasurer.measure(series.first().date.take(5), labelStyle)
+    // X 轴首尾日期（MM.DD，避免 take(5) 截出 "2026-"）
+    val firstLabel = textMeasurer.measure(ChartGeometry.formatDateAxis(series.first().date), labelStyle)
     drawText(firstLabel, topLeft = Offset(leftPadding, size.height - bottomPadding + 6f))
     if (series.size > 1) {
-        val lastLabel = textMeasurer.measure(series.last().date.take(5), labelStyle)
+        val lastLabel = textMeasurer.measure(ChartGeometry.formatDateAxis(series.last().date), labelStyle)
         drawText(
             lastLabel,
             topLeft = Offset(size.width - rightPadding - lastLabel.size.width, size.height - bottomPadding + 6f)

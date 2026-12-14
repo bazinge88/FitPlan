@@ -22,7 +22,8 @@ object WorkoutFsm {
             val durationSec: Int?,
             val distanceMeters: Double?,
             val elapsedNow: Long,
-            val wallNow: Long
+            val wallNow: Long,
+            val isWarmup: Boolean = false
         ) : Action
 
         data class AdjustRest(val deltaSec: Int, val elapsedNow: Long, val wallNow: Long) : Action
@@ -72,16 +73,48 @@ object WorkoutFsm {
         if (state.status != SessionStatus.ACTIVE) return Transition(state)
         val block = state.currentBlock ?: return Transition(state)
         val slot = state.currentSlot ?: return Transition(state)
+
+        // 热身组：仅记录，不推进正式轮次、不进群聚微阶段、不触发强制休息
+        if (action.isWarmup) {
+            val draft = SetDraft(
+                exerciseId = slot.exerciseId,
+                exerciseName = slot.name,
+                blockId = block.id,
+                blockLabel = blockLabelOf(block),
+                blockType = block.type,
+                metric = slot.metric,
+                laterality = slot.laterality,
+                roundIndex = state.roundIndex + 1,
+                isClusterSet = false,
+                clusterSplitsDone = null,
+                weightKg = action.weightKg,
+                reps = action.reps,
+                durationSec = action.durationSec,
+                distanceMeters = action.distanceMeters,
+                isWarmup = true
+            )
+            return Transition(state, draft)
+        }
+
+        // 若处于弹性加轮选择态且用户直接打卡，自动视为确认加轮
+        val activeState = if (state.pendingOptionalRound) {
+            val updated = state.progress.toMutableMap()
+            updated[block.id] = (updated[block.id] ?: BlockProgress()).copy(pendingOptionalRound = false)
+            state.copy(pendingOptionalRound = false, progress = updated)
+        } else {
+            state
+        }
+
         val splits = slot.clusterSplits
 
         // 群聚：还没到最后一段 → 只推进微阶段并发起微间歇
-        if (splits.size >= 2 && state.clusterStage < splits.size - 1) {
-            val stageReps = action.reps ?: splits[state.clusterStage]
+        if (splits.size >= 2 && activeState.clusterStage < splits.size - 1) {
+            val stageReps = action.reps ?: splits[activeState.clusterStage]
             val intraSec = slot.intraRestSec ?: 15
             return Transition(
-                state.copy(
-                    clusterStage = state.clusterStage + 1,
-                    clusterReps = state.clusterReps + stageReps,
+                activeState.copy(
+                    clusterStage = activeState.clusterStage + 1,
+                    clusterReps = activeState.clusterReps + stageReps,
                     rest = RestState(
                         kind = RestKind.INTRA_SET,
                         durationSec = intraSec,
@@ -93,8 +126,13 @@ object WorkoutFsm {
             )
         }
 
+        val actualSplits = if (splits.size >= 2) {
+            activeState.clusterReps + (action.reps ?: splits.last())
+        } else {
+            emptyList()
+        }
         val finalReps = when {
-            splits.size >= 2 -> state.clusterReps.sum() + (action.reps ?: splits.last())
+            splits.size >= 2 -> actualSplits.sum()
             else -> action.reps
         }
 
@@ -106,16 +144,17 @@ object WorkoutFsm {
             blockType = block.type,
             metric = slot.metric,
             laterality = slot.laterality,
-            roundIndex = state.roundIndex + 1,
+            roundIndex = activeState.roundIndex + 1,
             isClusterSet = splits.size >= 2,
-            clusterSplitsDone = if (splits.size >= 2) slot.clusterPattern else null,
+            clusterSplitsDone = if (splits.size >= 2) actualSplits.joinToString("+") else null,
             weightKg = action.weightKg,
             reps = finalReps,
             durationSec = action.durationSec,
-            distanceMeters = action.distanceMeters
+            distanceMeters = action.distanceMeters,
+            isWarmup = false
         )
 
-        return advance(state.copy(clusterStage = 0, clusterReps = emptyList()), block.id, action, draft)
+        return advance(activeState.copy(clusterStage = 0, clusterReps = emptyList()), block.id, action, draft)
     }
 
     private fun advance(
@@ -127,15 +166,18 @@ object WorkoutFsm {
         val block = state.currentBlock ?: return Transition(state, draft)
         val progress = state.progress.toMutableMap()
         val existing = progress[blockId] ?: BlockProgress()
-        progress[blockId] = existing.copy(
-            roundIndex = state.roundIndex,
-            setsLogged = existing.setsLogged + 1
-        )
 
         // 组内还有下一个动作（超级组 / 三连组轮转）
         if (state.slotIndex < block.slots.size - 1) {
+            val nextSlot = state.slotIndex + 1
+            progress[blockId] = existing.copy(
+                roundIndex = state.roundIndex,
+                slotIndex = nextSlot,
+                setsLogged = existing.setsLogged + 1,
+                pendingOptionalRound = false
+            )
             return Transition(
-                state.copy(slotIndex = state.slotIndex + 1, progress = progress, rest = null),
+                state.copy(slotIndex = nextSlot, progress = progress, rest = null),
                 draft
             )
         }
@@ -149,29 +191,68 @@ object WorkoutFsm {
         )
 
         return when {
-            nextRound < block.roundsMin -> Transition(
-                state.copy(
+            nextRound < block.roundsMin -> {
+                progress[blockId] = existing.copy(
                     roundIndex = nextRound,
                     slotIndex = 0,
-                    progress = progress,
-                    rest = roundRest
-                ),
-                draft,
-                FsmEvent.RestStarted
-            )
+                    setsLogged = existing.setsLogged + 1,
+                    pendingOptionalRound = false
+                )
+                Transition(
+                    state.copy(
+                        roundIndex = nextRound,
+                        slotIndex = 0,
+                        progress = progress,
+                        rest = roundRest
+                    ),
+                    draft,
+                    FsmEvent.RestStarted
+                )
+            }
 
-            nextRound < block.roundsMax -> Transition(
-                state.copy(
+            nextRound < block.roundsMax -> {
+                progress[blockId] = existing.copy(
                     roundIndex = nextRound,
                     slotIndex = 0,
-                    progress = progress,
-                    pendingOptionalRound = true,
-                    rest = null
-                ),
-                draft
-            )
+                    setsLogged = existing.setsLogged + 1,
+                    pendingOptionalRound = true
+                )
+                // 弹性轮次到达 roundsMin 后立即开始轮间休息，供训练者休息同时决定是否加轮
+                Transition(
+                    state.copy(
+                        roundIndex = nextRound,
+                        slotIndex = 0,
+                        progress = progress,
+                        pendingOptionalRound = true,
+                        rest = roundRest
+                    ),
+                    draft,
+                    FsmEvent.RestStarted
+                )
+            }
 
-            else -> finishCurrentBlock(state.copy(progress = progress), action, draft)
+            else -> {
+                progress[blockId] = existing.copy(
+                    roundIndex = state.roundIndex,
+                    slotIndex = 0,
+                    setsLogged = existing.setsLogged + 1,
+                    pendingOptionalRound = false
+                )
+                finishCurrentBlock(state.copy(progress = progress), action, draft)
+            }
+        }
+    }
+
+    private fun nextUnfinishedBlockIndex(
+        blocks: List<com.suyi.fit.domain.PlanBlock>,
+        progress: Map<String, BlockProgress>,
+        currentIndex: Int
+    ): Int? {
+        if (blocks.isEmpty()) return null
+        val order = ((currentIndex + 1) until blocks.size) + (0 until currentIndex)
+        return order.firstOrNull { idx ->
+            val candidate = blocks[idx]
+            candidate.slots.isNotEmpty() && progress[candidate.id]?.done != true
         }
     }
 
@@ -182,14 +263,19 @@ object WorkoutFsm {
     ): Transition {
         val block = state.currentBlock ?: return Transition(state, draft)
         val progress = state.progress.toMutableMap()
-        progress[block.id] = (progress[block.id] ?: BlockProgress()).copy(done = true)
-        val nextIndex = state.blockIndex + 1
+        progress[block.id] = (progress[block.id] ?: BlockProgress()).copy(
+            done = true,
+            slotIndex = 0,
+            pendingOptionalRound = false
+        )
+        val nextIndex = nextUnfinishedBlockIndex(state.blocks, progress, state.blockIndex)
 
-        if (nextIndex >= state.blocks.size) {
+        if (nextIndex == null) {
             return Transition(
                 state.copy(
                     progress = progress,
                     status = SessionStatus.COMPLETED,
+                    pendingOptionalRound = false,
                     finishedAt = action.wallNow,
                     rest = null
                 ),
@@ -198,6 +284,10 @@ object WorkoutFsm {
             )
         }
 
+        val nextBlock = state.blocks[nextIndex]
+        val saved = progress[nextBlock.id]
+        val nextRound = (saved?.roundIndex ?: 0).coerceIn(0, (nextBlock.roundsMax - 1).coerceAtLeast(0))
+        val nextSlot = (saved?.slotIndex ?: 0).coerceIn(0, (nextBlock.slots.size - 1).coerceAtLeast(0))
         val rest = RestState(
             kind = RestKind.ROUND_REST,
             durationSec = block.restAfterRoundSec,
@@ -207,12 +297,12 @@ object WorkoutFsm {
         return Transition(
             state.copy(
                 blockIndex = nextIndex,
-                roundIndex = 0,
-                slotIndex = 0,
+                roundIndex = nextRound,
+                slotIndex = nextSlot,
                 clusterStage = 0,
                 clusterReps = emptyList(),
                 progress = progress,
-                pendingOptionalRound = false,
+                pendingOptionalRound = saved?.pendingOptionalRound ?: false,
                 rest = rest
             ),
             draft,
@@ -231,35 +321,58 @@ object WorkoutFsm {
         if (!state.pendingOptionalRound) return Transition(state)
         val block = state.currentBlock ?: return Transition(state)
         if (state.roundIndex >= block.roundsMax) return Transition(state)
-        return Transition(state.copy(pendingOptionalRound = false, slotIndex = 0, roundIndex = state.roundIndex))
+        val progress = state.progress.toMutableMap()
+        progress[block.id] = (progress[block.id] ?: BlockProgress()).copy(
+            roundIndex = state.roundIndex,
+            slotIndex = 0,
+            pendingOptionalRound = false
+        )
+        return Transition(
+            state.copy(
+                pendingOptionalRound = false,
+                slotIndex = 0,
+                roundIndex = state.roundIndex,
+                progress = progress
+            )
+        )
     }
 
     private fun finishBlockNow(state: ExecutionState, action: Action.FinishBlockNow): Transition {
         val block = state.currentBlock ?: return Transition(state)
         if (!state.pendingOptionalRound) return Transition(state)
         val progress = state.progress.toMutableMap()
-        progress[block.id] = (progress[block.id] ?: BlockProgress()).copy(done = true, roundIndex = state.roundIndex)
-        val nextIndex = state.blockIndex + 1
-        if (nextIndex >= state.blocks.size) {
+        progress[block.id] = (progress[block.id] ?: BlockProgress()).copy(
+            done = true,
+            roundIndex = state.roundIndex,
+            slotIndex = 0,
+            pendingOptionalRound = false
+        )
+        val nextIndex = nextUnfinishedBlockIndex(state.blocks, progress, state.blockIndex)
+        if (nextIndex == null) {
             return Transition(
                 state.copy(
                     progress = progress,
                     status = SessionStatus.COMPLETED,
                     pendingOptionalRound = false,
-                    finishedAt = action.wallNow
+                    finishedAt = action.wallNow,
+                    rest = null
                 ),
                 event = FsmEvent.SessionFinished
             )
         }
+        val nextBlock = state.blocks[nextIndex]
+        val saved = progress[nextBlock.id]
+        val nextRound = (saved?.roundIndex ?: 0).coerceIn(0, (nextBlock.roundsMax - 1).coerceAtLeast(0))
+        val nextSlot = (saved?.slotIndex ?: 0).coerceIn(0, (nextBlock.slots.size - 1).coerceAtLeast(0))
         return Transition(
             state.copy(
                 blockIndex = nextIndex,
-                roundIndex = 0,
-                slotIndex = 0,
+                roundIndex = nextRound,
+                slotIndex = nextSlot,
                 clusterStage = 0,
                 clusterReps = emptyList(),
                 progress = progress,
-                pendingOptionalRound = false
+                pendingOptionalRound = saved?.pendingOptionalRound ?: false
             ),
             event = FsmEvent.BlockFinished(block.id)
         )
@@ -269,16 +382,31 @@ object WorkoutFsm {
         val index = state.blocks.indexOfFirst { it.id == blockId }
         if (index < 0 || index == state.blockIndex) return Transition(state)
         val target = state.blocks[index]
-        val saved = state.progress[blockId]
+        if (target.slots.isEmpty()) return Transition(state)
+
+        // 保存当前块的精确槽位与弹性轮状态，跳回时不丢失进度
+        val progress = state.progress.toMutableMap()
+        state.currentBlock?.let { current ->
+            val cur = progress[current.id] ?: BlockProgress()
+            progress[current.id] = cur.copy(
+                roundIndex = state.roundIndex,
+                slotIndex = state.slotIndex,
+                pendingOptionalRound = state.pendingOptionalRound
+            )
+        }
+
+        val saved = progress[blockId]
         val round = (saved?.roundIndex ?: 0).coerceIn(0, (target.roundsMax - 1).coerceAtLeast(0))
+        val slot = (saved?.slotIndex ?: 0).coerceIn(0, (target.slots.size - 1).coerceAtLeast(0))
         return Transition(
             state.copy(
                 blockIndex = index,
                 roundIndex = round,
-                slotIndex = 0,
+                slotIndex = slot,
                 clusterStage = 0,
                 clusterReps = emptyList(),
-                pendingOptionalRound = false,
+                progress = progress,
+                pendingOptionalRound = saved?.pendingOptionalRound ?: false,
                 rest = null
             )
         )

@@ -2,7 +2,10 @@ package com.suyi.fit
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.testing.MigrationTestHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import com.suyi.fit.data.FitDatabase
 import com.suyi.fit.data.backup.BackupService
 import com.suyi.fit.data.backup.LegacyV1Importer
@@ -168,6 +171,91 @@ class DataLayerTest {
         } finally {
             second.close()
         }
+    }
+
+    @Test
+    fun v2BackupRestoreOverwritesBuiltInTemplateEditsWithoutCascadeLoss() = runTest {
+        V2DatabaseSeeder(database).seedIfNeeded()
+        // 用户修改内置第 1 天第 1 块轮次与槽位重量，并归档第 4 天
+        val day1BlockA = database.workoutPlanDao().blocksForDay("v2_day_1").first().block
+        database.workoutPlanDao().updateBlockRounds(day1BlockA.id, 4, 5)
+        val firstSlot = database.workoutPlanDao().slotsForBlock(day1BlockA.id).first()
+        database.workoutPlanDao().updateSlotWeight(firstSlot.id, 42.5)
+        database.workoutPlanDao().archiveDay("v2_day_4")
+
+        val payload = BackupService(context, database).exportJson()
+
+        // 模拟换机：新库已先跑完 Seeder 写入默认 4 天模板
+        val second = Room.inMemoryDatabaseBuilder(context, FitDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            V2DatabaseSeeder(second).seedIfNeeded()
+            val report = BackupService(context, second).importJson(payload, overwriteTemplates = true)
+            assertTrue(report.error, report.success)
+
+            val restoredBlock = second.workoutPlanDao().block(day1BlockA.id)!!
+            assertEquals(4, restoredBlock.targetRoundsMin)
+            assertEquals(5, restoredBlock.targetRoundsMax)
+            val restoredSlot = second.workoutPlanDao().slotsForBlock(day1BlockA.id).first { it.id == firstSlot.id }
+            assertEquals(42.5, restoredSlot.targetWeightKg!!, 1e-6)
+            // 验证所有内置槽位未被 CASCADE 误删
+            assertEquals(20, second.workoutPlanDao().allSlots().size)
+            // 验证归档状态被忠实恢复
+            assertEquals(3, second.workoutPlanDao().allDays().size)
+            assertEquals(4, second.workoutPlanDao().allDaysIncludingArchived().size)
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
+    fun migration1To2PreservesExistingSessionsAndSets() {
+        val dbName = "migration-test-1-2"
+        val helper = MigrationTestHelper(
+            InstrumentationRegistry.getInstrumentation(),
+            FitDatabase::class.java,
+            emptyList(),
+            FrameworkSQLiteOpenHelperFactory()
+        )
+        helper.createDatabase(dbName, 1).apply {
+            execSQL(
+                """
+                INSERT INTO workout_sessions (
+                    id, day_id_snapshot, day_title_snapshot, status, started_at, last_active_at,
+                    active_round_index, active_slot_index, cluster_stage
+                ) VALUES ('sess-v1', 'v2_day_1', '上肢 A', 'ACTIVE', 1000, 2000, 1, 2, 0)
+                """.trimIndent()
+            )
+            execSQL(
+                """
+                INSERT INTO logged_sets (
+                    id, session_id, exercise_id, exercise_name_snapshot, block_id_snapshot,
+                    block_label_snapshot, block_type_snapshot, primary_metric_snapshot,
+                    laterality_snapshot, round_index, is_cluster_set, actual_weight_kg,
+                    actual_reps, is_warmup, completed_at
+                ) VALUES (
+                    'set-v1', 'sess-v1', 'ex_incline_db_press', '上斜哑铃卧推', 'v2_day_1_block_a',
+                    'A组', 'TRISET', 'WEIGHT_REPS', 'BILATERAL', 1, 0, 22.5, 8, 0, 1500
+                )
+                """.trimIndent()
+            )
+            close()
+        }
+
+        val migrated = helper.runMigrationsAndValidate(dbName, 2, true, FitDatabase.MIGRATION_1_2)
+        migrated.query("SELECT id, pending_optional_round, completed_block_ids FROM workout_sessions WHERE id = 'sess-v1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("sess-v1", cursor.getString(0))
+            assertEquals(0, cursor.getInt(1))
+            assertTrue(cursor.isNull(2))
+        }
+        migrated.query("SELECT actual_weight_kg, actual_reps FROM logged_sets WHERE id = 'set-v1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(22.5, cursor.getDouble(0), 1e-6)
+            assertEquals(8, cursor.getInt(1))
+        }
+        migrated.close()
     }
 
     companion object {

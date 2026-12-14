@@ -86,7 +86,7 @@ fun SwitchBlockSheet(
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    NumericText(text = block.slots.first().code, size = 14, color = FitColors.Signal)
+                    NumericText(text = block.slots.firstOrNull()?.code ?: "—", size = 14, color = FitColors.Signal)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
