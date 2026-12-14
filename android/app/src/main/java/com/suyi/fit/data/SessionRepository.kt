@@ -237,6 +237,8 @@ class SessionRepository(
 
     suspend fun deleteSet(setId: String) = dao.deleteSet(setId)
 
+    suspend fun deleteSession(sessionId: String) = dao.deleteSession(sessionId)
+
     /**
      * 非线性跨日切换：
      * - suspendCurrent = true：挂起当前会话（保留游标，可随时切回）

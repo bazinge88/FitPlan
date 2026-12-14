@@ -16,6 +16,9 @@ import com.suyi.fit.domain.Laterality
 import com.suyi.fit.domain.MetricType
 import com.suyi.fit.domain.SessionStatus
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -206,6 +209,73 @@ class BackupService(
     suspend fun exportTo(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = exportJson().toByteArray(Charsets.UTF_8)
+            val stream = context.contentResolver.openOutputStream(uri)
+                ?: error("无法写入目标文件")
+            stream.use { it.write(payload) }
+        }
+    }
+
+    /** 导出人类可读 Markdown 训练日志（按时间倒序，过滤空会话，零第三方依赖）。 */
+    suspend fun exportMarkdown(): String = withContext(Dispatchers.IO) {
+        val sessionDao = database.sessionExecutionDao()
+        val sessions = sessionDao.allSessions()
+            .filter { it.status == SessionStatus.COMPLETED || it.status == SessionStatus.ABORTED }
+            .sortedByDescending { it.startedAt }
+        val setsBySession = sessionDao.allSets().groupBy { it.sessionId }
+        val dateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault())
+        val sb = StringBuilder()
+        sb.append("# Fit 训练日志\n\n")
+        var written = 0
+        for (session in sessions) {
+            val sets = setsBySession[session.id].orEmpty()
+            if (sets.isEmpty()) continue
+            written++
+            val working = sets.filter { !it.isWarmup }
+            val volume = working.sumOf { s ->
+                val mult = if (s.lateralitySnapshot == Laterality.UNILATERAL) 2.0 else 1.0
+                (s.actualWeightKg ?: 0.0) * (s.actualReps ?: 0) * mult
+            }.roundToInt()
+            val durationMin = session.finishedAt?.let { ((it - session.startedAt) / 60_000L).coerceAtLeast(1L) }
+            sb.append("## ").append(dateFormatter.format(Instant.ofEpochMilli(session.startedAt)))
+                .append(" · ").append(session.dayTitleSnapshot).append("\n")
+            sb.append("- 正式组：").append(working.size)
+                .append(" 组 · 总容量：").append(volume).append(" kg")
+            if (durationMin != null) sb.append(" · 时长：").append(durationMin).append(" 分钟")
+            sb.append("\n\n")
+            for (set in sets) {
+                val tag = if (set.isWarmup) "[热身] " else ""
+                val lat = if (set.lateralitySnapshot == Laterality.UNILATERAL) "（单侧）" else ""
+                val detail = when (set.primaryMetricSnapshot) {
+                    MetricType.WEIGHT_REPS -> {
+                        val w = set.actualWeightKg?.let { Invariants.formatWeight(it) + "kg" } ?: "自重"
+                        val r = set.clusterSplitsDone ?: (set.actualReps?.toString() ?: "")
+                        "$w × $r"
+                    }
+                    MetricType.ISOMETRIC_SEC -> {
+                        val w = set.actualWeightKg?.let { Invariants.formatWeight(it) + "kg · " } ?: ""
+                        "$w${set.actualDurationSec ?: 0} 秒"
+                    }
+                    MetricType.DISTANCE_M -> {
+                        val w = set.actualWeightKg?.let { Invariants.formatWeight(it) + "kg · " } ?: ""
+                        val d = set.actualDistanceMeters?.let { Invariants.formatWeight(it) } ?: "0"
+                        "$w$d 米"
+                    }
+                }
+                sb.append("- ").append(tag).append(set.blockLabelSnapshot).append(" · ")
+                    .append(set.exerciseNameSnapshot).append(lat)
+                    .append(" · R").append(set.roundIndex).append("：").append(detail).append("\n")
+            }
+            sb.append("\n")
+        }
+        if (written == 0) {
+            sb.append("暂无训练记录。\n")
+        }
+        sb.toString()
+    }
+
+    suspend fun exportMarkdownTo(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = exportMarkdown().toByteArray(Charsets.UTF_8)
             val stream = context.contentResolver.openOutputStream(uri)
                 ?: error("无法写入目标文件")
             stream.use { it.write(payload) }

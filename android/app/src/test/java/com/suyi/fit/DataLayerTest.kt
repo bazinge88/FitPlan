@@ -12,6 +12,7 @@ import com.suyi.fit.data.backup.LegacyV1Importer
 import com.suyi.fit.data.seed.SeedPlan
 import com.suyi.fit.data.seed.V2DatabaseSeeder
 import com.suyi.fit.domain.MetricType
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -256,6 +257,23 @@ class DataLayerTest {
             assertEquals(8, cursor.getInt(1))
         }
         migrated.close()
+    }
+
+    @Test
+    fun exerciseLibraryAggregatesPrsAndMarkdownExportsCleanly() = runTest {
+        V2DatabaseSeeder(database).seedIfNeeded()
+        LegacyV1Importer(database).import(LEGACY_FIXTURE)
+
+        val library = database.telemetryAndHistoryDao().observeExerciseLibrary().first()
+        assertEquals(20, library.size)
+        val press = library.first { it.exerciseId == "ex_incline_db_press" }
+        assertEquals(2, press.totalWorkingSets)
+        assertEquals(10.0, press.maxWeightKg!!, 1e-6)
+
+        val md = BackupService(context, database).exportMarkdown()
+        assertTrue(md.contains("# Fit 训练日志"))
+        assertTrue(md.contains("上斜哑铃卧推"))
+        assertTrue(md.contains("单手农夫行走"))
     }
 
     companion object {

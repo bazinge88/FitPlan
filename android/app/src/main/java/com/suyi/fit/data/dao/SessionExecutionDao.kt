@@ -73,6 +73,10 @@ abstract class SessionExecutionDao {
     @Query("DELETE FROM logged_sets WHERE id = :setId")
     abstract suspend fun deleteSet(setId: String)
 
+    /** 删除整次历史训练（FK ON DELETE CASCADE 自动清理关联 logged_sets）。 */
+    @Query("DELETE FROM workout_sessions WHERE id = :sessionId")
+    abstract suspend fun deleteSession(sessionId: String)
+
     @Query("UPDATE exercises_master SET latest_weight_kg = :weightKg WHERE id = :exerciseId")
     abstract suspend fun updateLatestWeight(exerciseId: String, weightKg: Double?)
 

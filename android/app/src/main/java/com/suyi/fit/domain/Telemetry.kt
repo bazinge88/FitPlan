@@ -38,6 +38,20 @@ data class SessionTimelineRow(
     val volumeKg: Double
 )
 
+/** 动作库与 PR 看板行：直接按动作检索全部 PR 与最近训练时间。 */
+data class ExerciseLibraryRow(
+    val exerciseId: String,
+    val name: String,
+    val metric: MetricType,
+    val laterality: Laterality,
+    val totalWorkingSets: Int,
+    val maxWeightKg: Double?,
+    val bestE1RmKg: Double?,
+    val maxDurationSec: Int?,
+    val maxDistanceMeters: Double?,
+    val lastTrainedAt: Long?
+)
+
 /** 曲线纵轴可选项，随动作 MetricType 自适应。 */
 enum class ChartMetric(val label: String, val unit: String) {
     TOP_WEIGHT("最大负重", "kg"),

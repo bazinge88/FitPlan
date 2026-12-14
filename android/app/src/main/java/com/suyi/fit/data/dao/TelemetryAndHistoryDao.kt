@@ -4,8 +4,9 @@ import androidx.room.Dao
 import androidx.room.Query
 import androidx.room.Update
 import com.suyi.fit.data.entity.LoggedSetEntity
-import com.suyi.fit.domain.ExercisePrSummary
 import com.suyi.fit.domain.CalendarDay
+import com.suyi.fit.domain.ExerciseLibraryRow
+import com.suyi.fit.domain.ExercisePrSummary
 import com.suyi.fit.domain.ExerciseTelemetryPoint
 import com.suyi.fit.domain.SessionTimelineRow
 import kotlinx.coroutines.flow.Flow
@@ -197,6 +198,30 @@ interface TelemetryAndHistoryDao {
 
     @Query("SELECT * FROM logged_sets WHERE session_id = :sessionId ORDER BY completed_at ASC, round_index ASC")
     fun observeSetsForSession(sessionId: String): Flow<List<LoggedSetEntity>>
+
+    /** 动作库 / PR 看板：所有活跃或有历史记录的动作及其全量 PR 极值。 */
+    @Query(
+        """
+        SELECT
+            e.id AS exerciseId,
+            e.name AS name,
+            e.primary_metric AS metric,
+            e.laterality AS laterality,
+            COUNT(l.id) AS totalWorkingSets,
+            MAX(l.actual_weight_kg) AS maxWeightKg,
+            MAX(CASE WHEN l.actual_reps > 0 AND l.actual_weight_kg > 0
+                THEN l.actual_weight_kg * (1.0 + l.actual_reps / 30.0) END) AS bestE1RmKg,
+            MAX(l.actual_duration_sec) AS maxDurationSec,
+            MAX(l.actual_distance_meters) AS maxDistanceMeters,
+            MAX(l.completed_at) AS lastTrainedAt
+        FROM exercises_master e
+        LEFT JOIN logged_sets l ON l.exercise_id = e.id AND l.is_warmup = 0
+        WHERE e.is_archived = 0 OR l.id IS NOT NULL
+        GROUP BY e.id
+        ORDER BY CASE WHEN MAX(l.completed_at) IS NULL THEN 1 ELSE 0 END, MAX(l.completed_at) DESC, e.name ASC
+        """
+    )
+    fun observeExerciseLibrary(): Flow<List<ExerciseLibraryRow>>
 
     @Update
     suspend fun updateSet(set: LoggedSetEntity)

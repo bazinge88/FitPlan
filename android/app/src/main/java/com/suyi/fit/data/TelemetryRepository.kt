@@ -2,6 +2,7 @@ package com.suyi.fit.data
 
 import com.suyi.fit.data.dao.TelemetryAndHistoryDao
 import com.suyi.fit.domain.CalendarDay
+import com.suyi.fit.domain.ExerciseLibraryRow
 import com.suyi.fit.domain.ExercisePrSummary
 import com.suyi.fit.domain.ExerciseTelemetryPoint
 import com.suyi.fit.domain.SessionTimelineRow
@@ -36,6 +37,9 @@ class TelemetryRepository(private val dao: TelemetryAndHistoryDao) {
 
     fun observeSetsForSession(sessionId: String): Flow<List<LoggedSetEntity>> =
         dao.observeSetsForSession(sessionId)
+
+    fun observeExerciseLibrary(): Flow<List<ExerciseLibraryRow>> =
+        dao.observeExerciseLibrary()
 
     suspend fun updateSet(set: LoggedSetEntity) = dao.updateSet(set)
 }
