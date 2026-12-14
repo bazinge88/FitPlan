@@ -18,8 +18,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,8 +33,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.suyi.fit.data.LoggedReceipt
 import com.suyi.fit.domain.PlanBlock
 import com.suyi.fit.domain.PlanDay
 import com.suyi.fit.domain.PlanSlot
@@ -42,12 +50,21 @@ import com.suyi.fit.ui.components.SignalButton
 import com.suyi.fit.ui.components.StatusPill
 import com.suyi.fit.ui.theme.FitColors
 import com.suyi.fit.ui.theme.numericStyle
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 @Composable
 fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
     val ui by vm.state.collectAsStateWithLifecycle()
     var editingDayId by remember { mutableStateOf<String?>(null) }
+    var endDialogOpen by remember { mutableStateOf(false) }
+
+    val view = LocalView.current
+    val keepOnActive = ui.keepScreenOn && ui.execution != null
+    DisposableEffect(view, keepOnActive) {
+        view.keepScreenOn = keepOnActive
+        onDispose { view.keepScreenOn = false }
+    }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(vm::importFrom)
@@ -73,11 +90,22 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
             else -> ExecutionPane(
                 state = ui.execution!!,
                 resumeBanner = ui.resumeBanner,
+                keepScreenOn = ui.keepScreenOn,
+                undoReceipt = ui.undoReceipt,
+                lastHint = ui.lastHint,
+                isoTimer = ui.isoTimer,
                 clock = vm.clock,
+                onToggleKeepScreenOn = vm::toggleKeepScreenOn,
                 onPause = vm::pauseSession,
                 onResume = vm::resumeSession,
-                onAbort = vm::abortSession,
+                onRequestEnd = { endDialogOpen = true },
                 onComplete = vm::completeSet,
+                onUndo = vm::undoLastSet,
+                onToggleIso = { ui.execution?.currentSlot?.id?.let(vm::toggleIsoTimer) },
+                onResetIso = { ui.execution?.currentSlot?.id?.let(vm::resetIsoTimer) },
+                onAdjustIso = { delta -> ui.execution?.currentSlot?.id?.let { vm.adjustIsoSeconds(it, delta) } },
+                onSetIso = { sec -> ui.execution?.currentSlot?.id?.let { vm.setIsoSeconds(it, sec) } },
+                onIsoTargetReached = { ui.execution?.currentSlot?.id?.let(vm::onIsoTargetReached) },
                 onAdjustRest = vm::adjustRest,
                 onSkipRest = vm::skipRest,
                 onRestElapsed = vm::onRestElapsed,
@@ -91,6 +119,51 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
         ui.message?.let { message ->
             MessageBar(message = message, onDismiss = vm::consumeMessage, modifier = Modifier.align(Alignment.BottomCenter))
         }
+    }
+
+    if (endDialogOpen && ui.execution != null) {
+        val logged = ui.execution!!.totalSetsLogged
+        AlertDialog(
+            onDismissRequest = { endDialogOpen = false },
+            containerColor = FitColors.SurfaceHigh,
+            title = { Text("结束本次训练？", color = FitColors.TextPrimary) },
+            text = {
+                Text(
+                    text = if (logged > 0) "已完成 $logged 组正式训练。可保存为完赛战报，或直接放弃。" else "尚未记录正式组，确认放弃本次训练？",
+                    color = FitColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                if (logged > 0) {
+                    TextButton(onClick = {
+                        endDialogOpen = false
+                        vm.finishSessionManually()
+                    }) { Text("保存战报", color = FitColors.Signal) }
+                } else {
+                    TextButton(onClick = {
+                        endDialogOpen = false
+                        vm.abortSession()
+                    }) { Text("放弃", color = FitColors.Danger) }
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (logged > 0) {
+                        TextButton(onClick = {
+                            endDialogOpen = false
+                            vm.abortSession()
+                        }) { Text("放弃", color = FitColors.Danger) }
+                    }
+                    TextButton(onClick = { endDialogOpen = false }) {
+                        Text("继续练", color = FitColors.TextSecondary)
+                    }
+                }
+            }
+        )
+    }
+
+    ui.summary?.let { summary ->
+        SessionSummarySheet(summary = summary, onDismiss = vm::dismissSummary)
     }
 
     if (ui.switchSheetOpen && ui.execution != null) {
@@ -211,11 +284,22 @@ private fun PlanPicker(
 private fun ExecutionPane(
     state: ExecutionState,
     resumeBanner: Boolean,
+    keepScreenOn: Boolean,
+    undoReceipt: LoggedReceipt?,
+    lastHint: String?,
+    isoTimer: IsometricTimerState,
     clock: com.suyi.fit.platform.MonotonicClock,
+    onToggleKeepScreenOn: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onAbort: () -> Unit,
-    onComplete: (Double?, Int?, Int?, Double?) -> Unit,
+    onRequestEnd: () -> Unit,
+    onComplete: (Double?, Int?, Int?, Double?, Boolean) -> Unit,
+    onUndo: () -> Unit,
+    onToggleIso: () -> Unit,
+    onResetIso: () -> Unit,
+    onAdjustIso: (Int) -> Unit,
+    onSetIso: (Int) -> Unit,
+    onIsoTargetReached: () -> Unit,
     onAdjustRest: (Int) -> Unit,
     onSkipRest: () -> Unit,
     onRestElapsed: () -> Unit,
@@ -242,13 +326,31 @@ private fun ExecutionPane(
                     color = FitColors.TextSecondary
                 )
             }
-            if (state.status == com.suyi.fit.domain.SessionStatus.PAUSED) {
-                GhostButton(text = "继续", modifier = Modifier.width(72.dp), onClick = onResume)
-            } else {
-                GhostButton(text = "挂起", modifier = Modifier.width(72.dp), onClick = onPause)
+            Box(
+                modifier = Modifier
+                    .height(48.dp)
+                    .border(
+                        1.dp,
+                        if (keepScreenOn) FitColors.Signal else FitColors.Hairline,
+                        RoundedCornerShape(2.dp)
+                    )
+                    .clickable(onClick = onToggleKeepScreenOn)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                MicroLabel(
+                    text = if (keepScreenOn) "常亮 ✓" else "常亮",
+                    color = if (keepScreenOn) FitColors.Signal else FitColors.TextSecondary
+                )
             }
-            Spacer(Modifier.width(8.dp))
-            GhostButton(text = "结束", modifier = Modifier.width(64.dp), onClick = onAbort)
+            Spacer(Modifier.width(6.dp))
+            if (state.status == com.suyi.fit.domain.SessionStatus.PAUSED) {
+                GhostButton(text = "继续", modifier = Modifier.width(64.dp), onClick = onResume)
+            } else {
+                GhostButton(text = "挂起", modifier = Modifier.width(64.dp), onClick = onPause)
+            }
+            Spacer(Modifier.width(6.dp))
+            GhostButton(text = "结束", modifier = Modifier.width(60.dp), onClick = onRequestEnd)
         }
 
         Spacer(Modifier.height(12.dp))
@@ -294,6 +396,33 @@ private fun ExecutionPane(
             }
         }
 
+        if (undoReceipt != null) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .background(FitColors.Surface, RoundedCornerShape(2.dp))
+                    .border(1.dp, FitColors.Hairline, RoundedCornerShape(2.dp))
+                    .padding(start = 12.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MicroLabel(
+                    text = "已记 " + undoReceipt.summary,
+                    color = FitColors.TextSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clickable(onClick = onUndo)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    MicroLabel("撤销", color = FitColors.Signal)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
         if (state.pendingOptionalRound) {
             Row(
                 Modifier.fillMaxWidth(),
@@ -311,6 +440,13 @@ private fun ExecutionPane(
                 block = block,
                 execution = state,
                 clock = clock,
+                isoTimer = isoTimer,
+                lastHint = lastHint,
+                onToggleIso = onToggleIso,
+                onResetIso = onResetIso,
+                onAdjustIso = onAdjustIso,
+                onSetIso = onSetIso,
+                onIsoTargetReached = onIsoTargetReached,
                 onComplete = onComplete,
                 onPeek = { onPeek(slot.exerciseId) }
             )
@@ -376,6 +512,86 @@ private fun SlotChip(slot: PlanSlot, active: Boolean) {
         if (slot.isCluster) {
             MicroLabel(slot.clusterPattern ?: "", color = FitColors.Success)
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionSummarySheet(summary: SessionSummaryUi, onDismiss: () -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = FitColors.Black
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            MicroLabel("训练完成", color = FitColors.Signal)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = summary.dayTitle,
+                style = androidx.compose.material3.MaterialTheme.typography.headlineMedium,
+                color = FitColors.TextPrimary
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SummaryStatCard("时长", summary.durationMinutes.toString() + " 分", Modifier.weight(1f))
+                SummaryStatCard(
+                    "正式组",
+                    summary.workingSets.toString() + if (summary.warmupSets > 0) " (+" + summary.warmupSets + ")" else "",
+                    Modifier.weight(1f)
+                )
+                SummaryStatCard("总容量", summary.totalVolumeKg.roundToInt().toString() + " kg", Modifier.weight(1f))
+            }
+
+            if (summary.prs.isNotEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                Hairline()
+                Spacer(Modifier.height(12.dp))
+                MicroLabel("本次新 PR", color = FitColors.Signal)
+                Spacer(Modifier.height(8.dp))
+                summary.prs.forEach { hit ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusPill("PR", FitColors.Signal)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = hit.exerciseName,
+                            style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                            color = FitColors.TextPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        NumericText(text = hit.detail, size = 13, color = FitColors.Success)
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+            SignalButton(text = "收工", modifier = Modifier.fillMaxWidth(), onClick = onDismiss)
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun SummaryStatCard(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .background(FitColors.Surface, RoundedCornerShape(2.dp))
+            .padding(12.dp)
+    ) {
+        MicroLabel(label, color = FitColors.TextSecondary)
+        Spacer(Modifier.height(4.dp))
+        NumericText(text = value, size = 18, color = FitColors.TextPrimary)
     }
 }
 

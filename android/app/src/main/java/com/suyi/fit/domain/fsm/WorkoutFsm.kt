@@ -33,6 +33,7 @@ object WorkoutFsm {
         data class JumpToBlock(val blockId: String) : Action
         data class Pause(val wallNow: Long) : Action
         data class Resume(val wallNow: Long) : Action
+        data class FinishEarly(val wallNow: Long) : Action
         data class Abort(val wallNow: Long) : Action
     }
 
@@ -50,6 +51,19 @@ object WorkoutFsm {
         }
         is Action.Resume -> if (state.status == SessionStatus.PAUSED) {
             Transition(state.copy(status = SessionStatus.ACTIVE))
+        } else {
+            Transition(state)
+        }
+        is Action.FinishEarly -> if (state.status.isOpen) {
+            Transition(
+                state.copy(
+                    status = SessionStatus.COMPLETED,
+                    pendingOptionalRound = false,
+                    finishedAt = action.wallNow,
+                    rest = null
+                ),
+                event = FsmEvent.SessionFinished
+            )
         } else {
             Transition(state)
         }

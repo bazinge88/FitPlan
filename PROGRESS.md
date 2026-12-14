@@ -7,8 +7,8 @@
 | 阶段 | 内容 | 状态 | 门禁证据 |
 | --- | --- | --- | --- |
 | 2.1-P1 | 底层缺陷根治 + Room v1→v2 迁移加固 | 通过 | 30/30 单测全绿（含 `MigrationTestHelper` 1→2、非线性跳块、重启 extend、响应式历史 Flow、v2 `@Upsert` 备份）；`assembleDebug` + `lintDebug` 0 errors |
-| 2.1-P2 | 健身房单手极速训练流（Undo/热身/等长/群聚/PR战报/常亮） | 进行中 | 待验证 |
-| 2.1-P3 | 历史双视图（动作库 & PR 看板 + 月度摘要 + Markdown 导出） | 待开始 | — |
+| 2.1-P2 | 健身房单手极速训练流（Undo/热身/等长/群聚/PR战报/常亮） | 通过 | 33/33 单测全绿（含单步原子撤销、热身不覆写负重、历史排除 PR 判定）；`clean testDebugUnitTest assembleDebug` + `lintDebug` 0 errors |
+| 2.1-P3 | 历史双视图（动作库 & PR 看板 + 月度摘要 + Markdown 导出） | 进行中 | 待验证 |
 | 2.1-P4 | 完整计划编辑器 + 备份策略 + 资源清理 + Release APK | 待开始 | — |
 
 ## Fit 2.0 原始阶段状态（全部通过）

@@ -16,6 +16,9 @@ class TelemetryRepository(private val dao: TelemetryAndHistoryDao) {
 
     suspend fun prSummary(exerciseId: String): ExercisePrSummary = dao.prSummary(exerciseId)
 
+    suspend fun prSummaryExcludingSession(exerciseId: String, excludeSessionId: String): ExercisePrSummary =
+        dao.prSummaryExcludingSession(exerciseId, excludeSessionId)
+
     suspend fun lastSessionSets(exerciseId: String): List<LoggedSetEntity> =
         dao.lastSessionSets(exerciseId)
 

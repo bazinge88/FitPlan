@@ -56,11 +56,12 @@ import com.suyi.fit.ui.theme.numericStyle
 import kotlinx.coroutines.delay
 import kotlin.math.roundToLong
 
-private enum class PadTarget { WEIGHT, REPS, DISTANCE }
+private enum class PadTarget { WEIGHT, REPS, DISTANCE, DURATION }
 
 /**
- * 下半屏拇指操作台：缺省负重步进、多态主输入、单一大打卡键。
- * 所有输入都是局部 state，不改状态机；只有"完成本组"才向上派发一次事件。
+ * 下半屏拇指操作台：缺省负重步进、多态主输入、热身组开关、单一大打卡键。
+ * 所有输入都是局部 state（等长计时提升至 ViewModel 防切 Tab 丢失）；
+ * 只有"完成本组"才向上派发一次事件。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,7 +70,14 @@ fun SetLoggerPanel(
     block: PlanBlock,
     execution: ExecutionState,
     clock: MonotonicClock,
-    onComplete: (Double?, Int?, Int?, Double?) -> Unit,
+    isoTimer: IsometricTimerState,
+    lastHint: String?,
+    onToggleIso: () -> Unit,
+    onResetIso: () -> Unit,
+    onAdjustIso: (Int) -> Unit,
+    onSetIso: (Int) -> Unit,
+    onIsoTargetReached: () -> Unit,
+    onComplete: (Double?, Int?, Int?, Double?, Boolean) -> Unit,
     onPeek: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -78,27 +86,41 @@ fun SetLoggerPanel(
     var weightText by remember(slot.id, slot.latestWeightKg) {
         mutableStateOf(initialWeight?.let { trimNumber(it) } ?: "")
     }
-    var reps by remember(slot.id) { mutableIntStateOf(slot.repsMin ?: 8) }
+    val splits = slot.clusterSplits
+    val clusterStage = execution.clusterStage
+    val defaultReps = if (splits.size >= 2) {
+        splits.getOrNull(clusterStage) ?: slot.repsMin ?: 8
+    } else {
+        slot.repsMin ?: 8
+    }
+    var reps by remember(slot.id, clusterStage) { mutableIntStateOf(defaultReps) }
     var distanceText by remember(slot.id) { mutableStateOf(slot.distanceMeters?.let { trimNumber(it) } ?: "") }
     var padTarget by remember(slot.id) { mutableStateOf<PadTarget?>(null) }
+    var isWarmup by remember(slot.id, execution.roundIndex, execution.slotIndex) { mutableStateOf(false) }
 
-    // 等长计时：单调时钟派生，息屏不漂移
-    var running by remember(slot.id) { mutableStateOf(false) }
-    var startedAt by remember(slot.id) { mutableStateOf(0L) }
-    var elapsedMs by remember(slot.id) { mutableStateOf(0L) }
-    LaunchedEffect(running, slot.id) {
-        if (!running) return@LaunchedEffect
-        while (running) {
-            elapsedMs = (clock.elapsedRealtimeMs() - startedAt).coerceAtLeast(0L)
+    val activeIso = if (isoTimer.slotId == slot.id) isoTimer else IsometricTimerState(slotId = slot.id)
+    var isoElapsedMs by remember(slot.id, activeIso.running, activeIso.accumulatedMs, activeIso.startedElapsedMs) {
+        mutableStateOf(activeIso.currentElapsedMs(clock.elapsedRealtimeMs()))
+    }
+    val targetDurationSec = slot.durationMin
+    LaunchedEffect(activeIso.running, activeIso.startedElapsedMs, activeIso.accumulatedMs, slot.id) {
+        if (!activeIso.running) {
+            isoElapsedMs = activeIso.accumulatedMs
+            return@LaunchedEffect
+        }
+        while (true) {
+            val current = activeIso.currentElapsedMs(clock.elapsedRealtimeMs())
+            isoElapsedMs = current
+            if (targetDurationSec != null && !activeIso.targetAlerted && current >= targetDurationSec * 1_000L) {
+                onIsoTargetReached()
+            }
             delay(100L)
         }
     }
 
-    val splits = slot.clusterSplits
-    val clusterStage = execution.clusterStage
     val inClusterMiddle = splits.size >= 2 && clusterStage > 0
 
-    val showFinalCue = slot.finalCueText != null && execution.isFinalSetOfBlock
+    val showFinalCue = !isWarmup && slot.finalCueText != null && execution.isFinalSetOfBlock
     val pulse = rememberInfiniteTransition(label = "finalCue")
     val pulseAlpha by pulse.animateFloat(
         initialValue = 0.35f,
@@ -122,6 +144,27 @@ fun SetLoggerPanel(
                 color = FitColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
+            // 热身组开关：群聚中途不显示，避免打断分段节奏
+            if (!inClusterMiddle) {
+                Box(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .border(
+                            1.dp,
+                            if (isWarmup) FitColors.Success else FitColors.Hairline,
+                            RoundedCornerShape(2.dp)
+                        )
+                        .background(
+                            if (isWarmup) FitColors.Success.copy(alpha = 0.14f) else Color.Transparent,
+                            RoundedCornerShape(2.dp)
+                        )
+                        .clickable { isWarmup = !isWarmup }
+                        .padding(horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    MicroLabel("热身", color = if (isWarmup) FitColors.Success else FitColors.TextSecondary)
+                }
+            }
             SparklineButton(onClick = onPeek)
         }
         Spacer(Modifier.height(4.dp))
@@ -131,6 +174,18 @@ fun SetLoggerPanel(
                 Spacer(Modifier.width(8.dp))
                 MicroLabel("· " + slot.cueText, color = FitColors.TextSecondary)
             }
+        }
+        if (lastHint != null) {
+            Spacer(Modifier.height(4.dp))
+            MicroLabel(
+                text = lastHint,
+                color = FitColors.TextSecondary,
+                modifier = Modifier.clickable(onClick = onPeek)
+            )
+        }
+        if (isWarmup) {
+            Spacer(Modifier.height(6.dp))
+            MicroLabel("热身模式 · 不推进正式轮次，不计入容量与 PR", color = FitColors.Success)
         }
 
         if (showFinalCue) {
@@ -191,18 +246,14 @@ fun SetLoggerPanel(
             )
 
             MetricType.ISOMETRIC_SEC -> IsometricRow(
-                running = running,
-                elapsedMs = elapsedMs,
-                targetMinutes = slot.durationMin,
-                onToggle = {
-                    if (running) {
-                        running = false
-                    } else {
-                        elapsedMs = 0L
-                        startedAt = clock.elapsedRealtimeMs()
-                        running = true
-                    }
-                }
+                running = activeIso.running,
+                elapsedMs = isoElapsedMs,
+                targetSec = slot.durationMin,
+                onToggle = onToggleIso,
+                onReset = onResetIso,
+                onMinus = { onAdjustIso(-5) },
+                onPlus = { onAdjustIso(5) },
+                onTap = { padTarget = PadTarget.DURATION }
             )
 
             MetricType.DISTANCE_M -> DistanceRow(
@@ -216,6 +267,7 @@ fun SetLoggerPanel(
         Spacer(Modifier.height(14.dp))
 
         val buttonLabel = when {
+            isWarmup -> "记录热身组"
             inClusterMiddle -> "完成第 " + (clusterStage + 1) + " 段 / " + splits.size
             slot.isCluster -> "完成本组 " + slot.clusterPattern
             else -> "完成本组"
@@ -226,13 +278,13 @@ fun SetLoggerPanel(
             onClick = {
                 val weight = weightText.toDoubleOrNull()?.let { snapToHalf(it) }
                 when (slot.metric) {
-                    MetricType.WEIGHT_REPS -> onComplete(weight, reps, null, null)
-                    MetricType.ISOMETRIC_SEC -> onComplete(weight, null, (elapsedMs / 1000L).toInt().coerceAtLeast(1), null)
-                    MetricType.DISTANCE_M -> onComplete(weight, null, null, distanceText.toDoubleOrNull())
-                }
-                if (slot.metric == MetricType.ISOMETRIC_SEC) {
-                    running = false
-                    elapsedMs = 0L
+                    MetricType.WEIGHT_REPS -> onComplete(weight, reps, null, null, isWarmup)
+                    MetricType.ISOMETRIC_SEC -> {
+                        val measuredSec = (isoElapsedMs / 1000L).toInt()
+                        val finalSec = if (measuredSec > 0) measuredSec else (slot.durationMin ?: 1)
+                        onComplete(weight, null, finalSec, null, isWarmup)
+                    }
+                    MetricType.DISTANCE_M -> onComplete(weight, null, null, distanceText.toDoubleOrNull(), isWarmup)
                 }
             }
         )
@@ -244,11 +296,13 @@ fun SetLoggerPanel(
             PadTarget.WEIGHT -> Triple("负重", "kg", true)
             PadTarget.REPS -> Triple("次数", "次", false)
             PadTarget.DISTANCE -> Triple("距离", "米", true)
+            PadTarget.DURATION -> Triple("保持秒数", "秒", false)
         }
         val initial = when (target) {
             PadTarget.WEIGHT -> weightText
             PadTarget.REPS -> reps.toString()
             PadTarget.DISTANCE -> distanceText
+            PadTarget.DURATION -> (isoElapsedMs / 1000L).toInt().takeIf { it > 0 }?.toString() ?: ""
         }
         ModalBottomSheet(
             onDismissRequest = { padTarget = null },
@@ -266,6 +320,7 @@ fun SetLoggerPanel(
                         PadTarget.WEIGHT -> weightText = snapToHalf(raw.toDoubleOrNull() ?: 0.0).let(::trimNumber)
                         PadTarget.REPS -> reps = (raw.toIntOrNull() ?: reps).coerceIn(1, 999)
                         PadTarget.DISTANCE -> distanceText = trimNumber(raw.toDoubleOrNull() ?: 0.0)
+                        PadTarget.DURATION -> onSetIso(raw.toIntOrNull() ?: 0)
                     }
                     padTarget = null
                 }
@@ -297,22 +352,58 @@ private fun RepsRow(reps: Int, onMinus: () -> Unit, onPlus: () -> Unit, onTap: (
 }
 
 @Composable
-private fun IsometricRow(running: Boolean, elapsedMs: Long, targetMinutes: Int?, onToggle: () -> Unit) {
+private fun IsometricRow(
+    running: Boolean,
+    elapsedMs: Long,
+    targetSec: Int?,
+    onToggle: () -> Unit,
+    onReset: () -> Unit,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    onTap: () -> Unit
+) {
+    val reached = targetSec != null && elapsedMs >= targetSec * 1_000L
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Column {
-            MicroLabel(if (targetMinutes != null) "目标 " + targetMinutes + " 秒" else "等长计时")
+        Column(
+            modifier = Modifier
+                .background(FitColors.SurfaceHigh, RoundedCornerShape(2.dp))
+                .clickable(enabled = !running, onClick = onTap)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            MicroLabel(
+                text = when {
+                    reached -> "已达标 · " + targetSec + " 秒"
+                    targetSec != null -> "目标 " + targetSec + " 秒（点此手填）"
+                    else -> "等长计时（点此手填）"
+                },
+                color = if (reached) FitColors.Success else FitColors.TextSecondary
+            )
             NumericText(
                 text = formatSeconds(elapsedMs),
-                size = 30,
-                color = if (running) FitColors.Signal else FitColors.TextPrimary
+                size = 28,
+                color = when {
+                    reached -> FitColors.Success
+                    running -> FitColors.Signal
+                    else -> FitColors.TextPrimary
+                }
             )
         }
         Spacer(Modifier.weight(1f))
+        if (!running && elapsedMs > 0L) {
+            StepButton("−5") { onMinus() }
+            Spacer(Modifier.width(6.dp))
+            StepButton("+5") { onPlus() }
+            Spacer(Modifier.width(6.dp))
+        }
         GhostButton(
-            text = if (running) "暂停" else "开始计时",
-            modifier = Modifier.width(120.dp),
+            text = if (running) "暂停" else if (elapsedMs > 0L) "继续" else "计时",
+            modifier = Modifier.width(84.dp),
             onClick = onToggle
         )
+        if (!running && elapsedMs > 0L) {
+            Spacer(Modifier.width(6.dp))
+            StepButton("↺") { onReset() }
+        }
     }
 }
 

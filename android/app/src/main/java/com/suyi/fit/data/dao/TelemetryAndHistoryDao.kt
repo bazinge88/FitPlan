@@ -73,6 +73,24 @@ interface TelemetryAndHistoryDao {
     )
     suspend fun prSummary(exerciseId: String): ExercisePrSummary
 
+    /** 排除指定会话后的历史 PR，用于完赛战报准确判定"本次新 PR"。 */
+    @Query(
+        """
+        SELECT
+            MAX(actual_weight_kg) AS maxWeightKg,
+            MAX(CASE WHEN actual_reps > 0 AND actual_weight_kg > 0
+                THEN actual_weight_kg * (1.0 + actual_reps / 30.0) END) AS bestE1RmKg,
+            MAX(actual_duration_sec) AS maxDurationSec,
+            MAX(actual_distance_meters) AS maxDistanceMeters,
+            COUNT(*) AS totalSets,
+            MIN(completed_at) AS firstAt,
+            MAX(completed_at) AS lastAt
+        FROM logged_sets
+        WHERE exercise_id = :exerciseId AND is_warmup = 0 AND session_id != :excludeSessionId
+        """
+    )
+    suspend fun prSummaryExcludingSession(exerciseId: String, excludeSessionId: String): ExercisePrSummary
+
     /** In-situ Peek：该动作最近一次训练的全部组次。 */
     @Query(
         """

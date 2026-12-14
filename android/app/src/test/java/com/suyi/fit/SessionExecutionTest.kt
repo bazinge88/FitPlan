@@ -222,4 +222,74 @@ class SessionExecutionTest {
         assertEquals(0, emitted.first().setCount)
         assertEquals(0.0, emitted.first().volumeKg, 1e-6)
     }
+
+    @Test
+    fun undoLastSetAtomicallyRewindsCursorDeletesSetAndRestoresWeight() = runTest {
+        val state = repository.newSession("v2_day_1")!!
+        val originalWeight = database.workoutPlanDao().exercise("ex_kneeling_shoulder_circle")?.latestWeightKg
+
+        val result = repository.handleWithReceipt(
+            state,
+            WorkoutFsm.Action.CompleteSet(25.0, 10, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs())
+        )
+        assertNotNull(result.receipt)
+        assertEquals(1, result.transition.state.slotIndex)
+        assertEquals(1, database.sessionExecutionDao().totalSetCount())
+        assertEquals(25.0, database.workoutPlanDao().exercise("ex_kneeling_shoulder_circle")?.latestWeightKg!!, 1e-6)
+
+        val rewound = repository.undoLastSet(result.receipt!!)
+        assertEquals(0, rewound.slotIndex)
+        assertEquals(0, database.sessionExecutionDao().totalSetCount())
+        assertEquals(originalWeight, database.workoutPlanDao().exercise("ex_kneeling_shoulder_circle")?.latestWeightKg)
+        assertEquals(0, repository.session(state.sessionId)?.activeSlotIndex)
+    }
+
+    @Test
+    fun warmupSetDoesNotOverwriteLatestWeight() = runTest {
+        val state = repository.newSession("v2_day_1")!!
+        val before = database.workoutPlanDao().exercise("ex_kneeling_shoulder_circle")?.latestWeightKg
+
+        val result = repository.handleWithReceipt(
+            state,
+            WorkoutFsm.Action.CompleteSet(
+                weightKg = 5.0,
+                reps = 15,
+                durationSec = null,
+                distanceMeters = null,
+                elapsedNow = clock.elapsedRealtimeMs(),
+                wallNow = clock.wallClockMs(),
+                isWarmup = true
+            )
+        )
+        assertNotNull(result.receipt)
+        assertEquals(0, result.transition.state.slotIndex)
+        assertEquals(before, database.workoutPlanDao().exercise("ex_kneeling_shoulder_circle")?.latestWeightKg)
+        assertEquals(1, database.sessionExecutionDao().totalSetCount())
+        assertTrue(repository.setsForSession(state.sessionId).first().isWarmup)
+    }
+
+    @Test
+    fun prSummaryExcludingSessionDetectsNewSessionPrAccurately() = runTest {
+        // 第 1 次训练：20kg × 8
+        var s1 = repository.newSession("v2_day_1")!!
+        s1 = repository.handle(
+            s1,
+            WorkoutFsm.Action.CompleteSet(20.0, 8, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs())
+        ).state
+        repository.handle(s1, WorkoutFsm.Action.FinishEarly(clock.wallClockMs()))
+
+        // 第 2 次训练：25kg × 8
+        clock.advance(86_400_000L)
+        var s2 = repository.newSession("v2_day_1")!!
+        s2 = repository.handle(
+            s2,
+            WorkoutFsm.Action.CompleteSet(25.0, 8, null, null, clock.elapsedRealtimeMs(), clock.wallClockMs())
+        ).state
+        repository.handle(s2, WorkoutFsm.Action.FinishEarly(clock.wallClockMs()))
+
+        val priorPr = database.telemetryAndHistoryDao()
+            .prSummaryExcludingSession("ex_kneeling_shoulder_circle", s2.sessionId)
+        assertEquals(20.0, priorPr.maxWeightKg!!, 1e-6)
+        assertEquals(1, priorPr.totalSets)
+    }
 }

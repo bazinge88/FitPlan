@@ -3,6 +3,8 @@ package com.suyi.fit.data
 import com.suyi.fit.data.dao.SessionExecutionDao
 import com.suyi.fit.data.entity.LoggedSetEntity
 import com.suyi.fit.data.entity.WorkoutSessionEntity
+import com.suyi.fit.domain.Invariants
+import com.suyi.fit.domain.MetricType
 import com.suyi.fit.domain.RestKind
 import com.suyi.fit.domain.SessionStatus
 import com.suyi.fit.domain.fsm.BlockProgress
@@ -15,6 +17,21 @@ import com.suyi.fit.domain.fsm.WorkoutFsm
 import com.suyi.fit.platform.MonotonicClock
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
+
+/** 刚落盘单组的撤销凭据：允许在训练中单步原子回滚。 */
+data class LoggedReceipt(
+    val setId: String,
+    val previousState: ExecutionState,
+    val exerciseId: String,
+    val updatedWeight: Boolean,
+    val previousWeightKg: Double?,
+    val summary: String
+)
+
+data class HandleResult(
+    val transition: Transition,
+    val receipt: LoggedReceipt? = null
+)
 
 /**
  * 会话执行仓库：把纯状态机接到 Room 上。
@@ -132,19 +149,37 @@ class SessionRepository(
     }
 
     /** 应用一个动作：状态机算出新状态，然后按需原子落盘。 */
-    suspend fun handle(state: ExecutionState, action: WorkoutFsm.Action): Transition {
+    suspend fun handle(state: ExecutionState, action: WorkoutFsm.Action): Transition =
+        handleWithReceipt(state, action).transition
+
+    /** 与 handle 相同，但当本次动作写入了 logged_sets 时返回可供单步撤销的凭据。 */
+    suspend fun handleWithReceipt(state: ExecutionState, action: WorkoutFsm.Action): HandleResult {
         val transition = WorkoutFsm.apply(state, action)
-        if (transition.state == state && transition.draft == null) return transition
+        if (transition.state == state && transition.draft == null) return HandleResult(transition)
 
         val now = clock.wallClockMs()
-        val cursor = cursorEntity(transition.state, now) ?: return transition
+        val cursor = cursorEntity(transition.state, now) ?: return HandleResult(transition)
         val draft = transition.draft
+        var receipt: LoggedReceipt? = null
         if (draft != null) {
-            dao.logSetAtomically(
-                set = draft.toEntity(state.sessionId, now),
-                weightToRemember = if (draft.isWarmup) null else draft.weightKg,
+            val prevWeight = planRepository.latestWeight(draft.exerciseId)
+            val entity = draft.toEntity(state.sessionId, now)
+            val rememberWeight = if (draft.isWarmup) null else draft.weightKg
+            val inserted = dao.logSetAtomically(
+                set = entity,
+                weightToRemember = rememberWeight,
                 cursorSession = cursor
             )
+            if (inserted) {
+                receipt = LoggedReceipt(
+                    setId = entity.id,
+                    previousState = state,
+                    exerciseId = draft.exerciseId,
+                    updatedWeight = rememberWeight != null,
+                    previousWeightKg = prevWeight,
+                    summary = formatDraftSummary(draft)
+                )
+            }
         } else {
             dao.updateSession(cursor)
         }
@@ -153,7 +188,47 @@ class SessionRepository(
             val finished = transition.state.finishedAt ?: now
             dao.closeSession(transition.state.sessionId, transition.state.status, finished)
         }
-        return transition
+        return HandleResult(transition, receipt)
+    }
+
+    /** 单步原子撤销上一组：删除组记录、恢复上次重量、回滚游标。 */
+    suspend fun undoLastSet(receipt: LoggedReceipt): ExecutionState {
+        val now = clock.wallClockMs()
+        val cursor = cursorEntity(receipt.previousState, now)
+        if (cursor != null) {
+            dao.undoSetAtomically(
+                setId = receipt.setId,
+                exerciseId = receipt.exerciseId,
+                restoreWeight = receipt.updatedWeight,
+                previousWeightKg = receipt.previousWeightKg,
+                cursorSession = cursor
+            )
+        }
+        return receipt.previousState
+    }
+
+    private fun formatDraftSummary(draft: SetDraft): String {
+        val prefix = if (draft.isWarmup) "热身 " else ""
+        val weight = draft.weightKg?.let { Invariants.formatWeight(it) + "kg" }
+        val detail = when (draft.metric) {
+            MetricType.WEIGHT_REPS -> {
+                val w = weight ?: "自重"
+                val r = draft.clusterSplitsDone ?: (draft.reps?.toString() ?: "")
+                "$w×$r"
+            }
+            MetricType.ISOMETRIC_SEC -> {
+                val w = if (weight != null) "$weight " else ""
+                "$w${draft.durationSec ?: 0}s"
+            }
+            MetricType.DISTANCE_M -> {
+                val w = if (weight != null) "$weight " else ""
+                val d = draft.distanceMeters?.let {
+                    if (it == it.toLong().toDouble()) it.toLong().toString() else it.toString()
+                } ?: "0"
+                "$w${d}m"
+            }
+        }
+        return prefix + draft.exerciseName + " " + detail
     }
 
     suspend fun setsForSession(sessionId: String): List<LoggedSetEntity> = dao.setsForSession(sessionId)

@@ -144,4 +144,22 @@ abstract class SessionExecutionDao {
         updateSession(cursorSession)
         return true
     }
+
+    /**
+     * 单步原子撤销：删掉刚写入的组 + 按需恢复动作主档上次负重 + 回滚会话游标，三者同事务提交。
+     */
+    @Transaction
+    open suspend fun undoSetAtomically(
+        setId: String,
+        exerciseId: String,
+        restoreWeight: Boolean,
+        previousWeightKg: Double?,
+        cursorSession: WorkoutSessionEntity
+    ) {
+        deleteSet(setId)
+        if (restoreWeight) {
+            updateLatestWeight(exerciseId, previousWeightKg)
+        }
+        updateSession(cursorSession)
+    }
 }
