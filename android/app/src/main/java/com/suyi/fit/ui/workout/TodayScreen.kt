@@ -41,6 +41,7 @@ import com.suyi.fit.data.LoggedReceipt
 import com.suyi.fit.domain.PlanBlock
 import com.suyi.fit.domain.PlanDay
 import com.suyi.fit.domain.PlanSlot
+import com.suyi.fit.domain.WeightRecommendation
 import com.suyi.fit.domain.fsm.ExecutionState
 import com.suyi.fit.platform.Haptics
 import com.suyi.fit.ui.components.GhostButton
@@ -98,6 +99,7 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
                 keepScreenOn = ui.keepScreenOn,
                 undoReceipt = ui.undoReceipt,
                 lastHint = ui.lastHint,
+                weightRecommendation = ui.weightRecommendation,
                 isoTimer = ui.isoTimer,
                 clock = vm.clock,
                 onToggleKeepScreenOn = vm::toggleKeepScreenOn,
@@ -393,6 +395,7 @@ private fun ExecutionPane(
     keepScreenOn: Boolean,
     undoReceipt: LoggedReceipt?,
     lastHint: String?,
+    weightRecommendation: WeightRecommendation?,
     isoTimer: IsometricTimerState,
     clock: com.suyi.fit.platform.MonotonicClock,
     onToggleKeepScreenOn: () -> Unit,
@@ -548,6 +551,7 @@ private fun ExecutionPane(
                 clock = clock,
                 isoTimer = isoTimer,
                 lastHint = lastHint,
+                weightRecommendation = weightRecommendation,
                 onToggleIso = onToggleIso,
                 onResetIso = onResetIso,
                 onAdjustIso = onAdjustIso,

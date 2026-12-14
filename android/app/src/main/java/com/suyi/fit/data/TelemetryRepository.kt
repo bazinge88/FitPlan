@@ -23,6 +23,9 @@ class TelemetryRepository(private val dao: TelemetryAndHistoryDao) {
     suspend fun lastSessionSets(exerciseId: String): List<LoggedSetEntity> =
         dao.lastSessionSets(exerciseId)
 
+    suspend fun recentWorkingSets(exerciseId: String, limit: Int = 40): List<LoggedSetEntity> =
+        dao.recentWorkingSets(exerciseId, limit)
+
     suspend fun calendar(fromMillis: Long, toMillis: Long): List<CalendarDay> =
         dao.calendarDays(fromMillis, toMillis)
 

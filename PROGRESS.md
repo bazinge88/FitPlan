@@ -10,6 +10,7 @@
 | 2.1-P2 | 健身房单手极速训练流（Undo/热身/等长/群聚/PR战报/常亮） | 通过 | 33/33 单测全绿（含单步原子撤销、热身不覆写负重、历史排除 PR 判定）；`clean testDebugUnitTest assembleDebug` + `lintDebug` 0 errors |
 | 2.1-P3 | 历史双视图（动作库 & PR 看板 + 月度摘要 + Markdown 导出） | 通过 | 34/34 单测全绿（含动作库 PR 聚合与 Markdown 导出验证）；`clean testDebugUnitTest assembleDebug` + `lintDebug` 0 errors |
 | 2.1-P4 | 完整计划编辑器 + 备份策略 + 资源清理 + Release APK | 通过 | 35/35 单测全绿（含模板 CRUD 不污染历史快照验证）；`clean testDebugUnitTest assembleDebug :app:lintDebug assembleRelease` 全绿（Lint 0 errors, 28 warnings）；交付 `artifacts/Fit-2.1.0.apk`（SHA-256 `255615dac5e7c93db94eebd1d0b28ae44bfc8c6876726204172a51268cbf91a0`） |
+| 2.1.1 | 智能负重推荐引擎（保守双渐进 + 抗降重主力 + 本次延续） | 通过 | 44/44 单测全绿（新增 `WeightRecommenderTest` 9 项）；`clean testDebugUnitTest assembleDebug :app:lintDebug assembleRelease` 0 errors；交付 `artifacts/Fit-2.1.1.apk`（SHA-256 `e82f8134dff1c85f896ad1ceca7bfeb383c1d1d56c136034d20f67ea6bf2c0bf`） |
 
 ### Fit 2.1 关键演进摘要
 

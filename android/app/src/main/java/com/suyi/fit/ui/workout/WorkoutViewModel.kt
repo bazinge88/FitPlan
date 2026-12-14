@@ -16,6 +16,8 @@ import com.suyi.fit.domain.Laterality
 import com.suyi.fit.domain.MetricType
 import com.suyi.fit.domain.PlanDay
 import com.suyi.fit.domain.SessionStatus
+import com.suyi.fit.domain.WeightRecommendation
+import com.suyi.fit.domain.WeightRecommender
 import com.suyi.fit.domain.fsm.ExecutionState
 import com.suyi.fit.domain.fsm.FsmEvent
 import com.suyi.fit.domain.fsm.SetDraft
@@ -23,6 +25,7 @@ import com.suyi.fit.domain.fsm.WorkoutFsm
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -74,6 +77,7 @@ data class WorkoutUiState(
     val lastLogged: SetDraft? = null,
     val undoReceipt: LoggedReceipt? = null,
     val lastHint: String? = null,
+    val weightRecommendation: WeightRecommendation? = null,
     val isoTimer: IsometricTimerState = IsometricTimerState(),
     val keepScreenOn: Boolean = false,
     val summary: SessionSummaryUi? = null,
@@ -115,16 +119,43 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
                 )
             }
         }
-        // 自动刷新当前动作的"上次战绩"单行提示
+        // 自动刷新当前动作的"智能负重推荐"与"上次历史战绩"（一次查询同时驱动，不把本次刚打的组误当成"上次"）
         viewModelScope.launch {
-            _state.map { it.execution?.currentSlot?.exerciseId }
+            _state.map { ui ->
+                val exec = ui.execution
+                val slot = exec?.currentSlot
+                val block = exec?.currentBlock
+                if (exec == null || slot == null || block == null) null
+                else SlotRecommendationKey(
+                    sessionId = exec.sessionId,
+                    blockId = block.id,
+                    slotId = slot.id,
+                    exerciseId = slot.exerciseId,
+                    totalSetsLogged = exec.totalSetsLogged
+                )
+            }
                 .distinctUntilChanged()
-                .collect { exerciseId ->
-                    if (exerciseId == null) {
-                        _state.update { it.copy(lastHint = null) }
+                .collectLatest { key ->
+                    if (key == null) {
+                        _state.update { it.copy(lastHint = null, weightRecommendation = null) }
                     } else {
-                        val lastSets = container.telemetryRepository.lastSessionSets(exerciseId)
-                        _state.update { it.copy(lastHint = formatLastHint(lastSets)) }
+                        val exec = _state.value.execution ?: return@collectLatest
+                        val slot = exec.currentSlot ?: return@collectLatest
+                        val block = exec.currentBlock ?: return@collectLatest
+                        val recentDesc = container.telemetryRepository.recentWorkingSets(key.exerciseId, limit = 40)
+                        val (currentSets, historySessions) = WeightRecommender.partitionBySession(
+                            recentWorkingSetsDesc = recentDesc,
+                            currentSessionId = key.sessionId
+                        )
+                        val rec = WeightRecommender.recommend(
+                            slot = slot,
+                            block = block,
+                            currentSessionSets = currentSets,
+                            historySessions = historySessions,
+                            nowWallMs = clock.wallClockMs()
+                        )
+                        val hint = formatLastHint(historySessions.firstOrNull().orEmpty())
+                        _state.update { it.copy(lastHint = hint, weightRecommendation = rec) }
                     }
                 }
         }
@@ -701,4 +732,11 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
 
     fun consumeMessage() = _state.update { it.copy(message = null) }
 
+    private data class SlotRecommendationKey(
+        val sessionId: String,
+        val blockId: String,
+        val slotId: String,
+        val exerciseId: String,
+        val totalSetsLogged: Int
+    )
 }

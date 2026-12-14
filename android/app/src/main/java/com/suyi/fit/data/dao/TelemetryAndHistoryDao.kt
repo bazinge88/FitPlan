@@ -107,6 +107,17 @@ interface TelemetryAndHistoryDao {
     )
     suspend fun lastSessionSets(exerciseId: String): List<LoggedSetEntity>
 
+    /** 最近若干条该动作正式工作组（时间倒序），走覆盖索引供智能负重推荐分析。 */
+    @Query(
+        """
+        SELECT * FROM logged_sets
+        WHERE exercise_id = :exerciseId AND is_warmup = 0
+        ORDER BY completed_at DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun recentWorkingSets(exerciseId: String, limit: Int = 40): List<LoggedSetEntity>
+
     /** 月历打卡点阵：按本地日聚合有有效打卡的日期（热身组不计入工作容量）。 */
     @Query(
         """

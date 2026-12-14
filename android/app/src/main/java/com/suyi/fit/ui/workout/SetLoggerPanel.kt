@@ -40,9 +40,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.suyi.fit.domain.Invariants
 import com.suyi.fit.domain.MetricType
 import com.suyi.fit.domain.PlanBlock
 import com.suyi.fit.domain.PlanSlot
+import com.suyi.fit.domain.RecommendationKind
+import com.suyi.fit.domain.WeightRecommendation
 import com.suyi.fit.domain.fsm.ExecutionState
 import com.suyi.fit.platform.MonotonicClock
 import com.suyi.fit.ui.components.GhostButton
@@ -72,6 +75,7 @@ fun SetLoggerPanel(
     clock: MonotonicClock,
     isoTimer: IsometricTimerState,
     lastHint: String?,
+    weightRecommendation: WeightRecommendation? = null,
     onToggleIso: () -> Unit,
     onResetIso: () -> Unit,
     onAdjustIso: (Int) -> Unit,
@@ -81,11 +85,23 @@ fun SetLoggerPanel(
     onPeek: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // 上次实际使用重量优先，其次才是计划目标重量 —— 这才叫"智能预填"
-    val initialWeight = slot.latestWeightKg ?: slot.targetWeightKg
-    var weightText by remember(slot.id, slot.latestWeightKg) {
+    // 智能推荐重量优先（本次延续 / 历史主力稳固），加载前以主档/计划重量兜底零闪烁
+    val activeRec = weightRecommendation?.takeIf { it.slotId == slot.id }
+    val setTurnKey = Triple(slot.id, execution.roundIndex, execution.slotIndex)
+    val initialWeight = activeRec?.weightKg ?: slot.latestWeightKg ?: slot.targetWeightKg
+    var weightText by remember(setTurnKey) {
         mutableStateOf(initialWeight?.let { trimNumber(it) } ?: "")
     }
+    var weightEditedByUser by remember(setTurnKey) { mutableStateOf(false) }
+    var upgradeAdopted by remember(setTurnKey) { mutableStateOf(false) }
+
+    LaunchedEffect(setTurnKey, activeRec) {
+        if (activeRec != null && !weightEditedByUser) {
+            weightText = activeRec.weightKg?.let { trimNumber(it) } ?: ""
+            upgradeAdopted = false
+        }
+    }
+
     val splits = slot.clusterSplits
     val clusterStage = execution.clusterStage
     val defaultReps = if (splits.size >= 2) {
@@ -96,7 +112,7 @@ fun SetLoggerPanel(
     var reps by remember(slot.id, clusterStage) { mutableIntStateOf(defaultReps) }
     var distanceText by remember(slot.id) { mutableStateOf(slot.distanceMeters?.let { trimNumber(it) } ?: "") }
     var padTarget by remember(slot.id) { mutableStateOf<PadTarget?>(null) }
-    var isWarmup by remember(slot.id, execution.roundIndex, execution.slotIndex) { mutableStateOf(false) }
+    var isWarmup by remember(setTurnKey) { mutableStateOf(false) }
 
     val activeIso = if (isoTimer.slotId == slot.id) isoTimer else IsometricTimerState(slotId = slot.id)
     var isoElapsedMs by remember(slot.id, activeIso.running, activeIso.accumulatedMs, activeIso.startedElapsedMs) {
@@ -206,13 +222,81 @@ fun SetLoggerPanel(
 
         Spacer(Modifier.height(14.dp))
 
+        // ---- 智能负重推荐提示 / 一键进阶建议 ----
+        if (!isWarmup && activeRec != null) {
+            val upKg = activeRec.suggestedUpKg
+            val baseKg = activeRec.weightKg
+            if (activeRec.kind == RecommendationKind.PROGRESS_UP && upKg != null && baseKg != null) {
+                val stepLabel = activeRec.stepKg?.let { "+" + Invariants.formatWeight(it) } ?: ""
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            if (upgradeAdopted) FitColors.Success else FitColors.Signal,
+                            RoundedCornerShape(2.dp)
+                        )
+                        .background(
+                            if (upgradeAdopted) FitColors.Success.copy(alpha = 0.12f)
+                            else FitColors.Signal.copy(alpha = 0.10f),
+                            RoundedCornerShape(2.dp)
+                        )
+                        .clickable {
+                            if (upgradeAdopted) {
+                                weightText = trimNumber(baseKg)
+                                upgradeAdopted = false
+                                weightEditedByUser = false
+                            } else {
+                                weightText = trimNumber(upKg)
+                                upgradeAdopted = true
+                                weightEditedByUser = true
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        MicroLabel(
+                            text = if (upgradeAdopted) {
+                                "已切进阶 ${Invariants.formatWeight(upKg)}kg（原 ${Invariants.formatWeight(baseKg)}kg）"
+                            } else {
+                                "明显进步 · 可尝试 ${Invariants.formatWeight(upKg)}kg ($stepLabel)"
+                            },
+                            color = if (upgradeAdopted) FitColors.Success else FitColors.Signal
+                        )
+                        activeRec.reason?.let { reason ->
+                            Spacer(Modifier.height(2.dp))
+                            MicroLabel(reason, color = FitColors.TextSecondary)
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    MicroLabel(
+                        text = if (upgradeAdopted) "还原" else "采纳",
+                        color = if (upgradeAdopted) FitColors.TextSecondary else FitColors.Signal
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+            } else if (activeRec.reason != null) {
+                MicroLabel(activeRec.reason, color = FitColors.TextSecondary)
+                Spacer(Modifier.height(6.dp))
+            }
+        }
+
         // ---- 重量行（渐进式缺省负重） ----
         Row(verticalAlignment = Alignment.CenterVertically) {
             MicroLabel(if (slot.metric == MetricType.WEIGHT_REPS) "负重 kg" else "附加负重 kg")
             Spacer(Modifier.weight(1f))
-            StepButton("−5") { weightText = adjustWeight(weightText, -5.0) }
+            StepButton("−5") {
+                weightText = adjustWeight(weightText, -5.0)
+                weightEditedByUser = true
+                upgradeAdopted = false
+            }
             Spacer(Modifier.width(6.dp))
-            StepButton("−2.5") { weightText = adjustWeight(weightText, -2.5) }
+            StepButton("−2.5") {
+                weightText = adjustWeight(weightText, -2.5)
+                weightEditedByUser = true
+                upgradeAdopted = false
+            }
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
@@ -229,9 +313,17 @@ fun SetLoggerPanel(
                 )
             }
             Spacer(Modifier.width(6.dp))
-            StepButton("+2.5") { weightText = adjustWeight(weightText, 2.5) }
+            StepButton("+2.5") {
+                weightText = adjustWeight(weightText, 2.5)
+                weightEditedByUser = true
+                upgradeAdopted = false
+            }
             Spacer(Modifier.width(6.dp))
-            StepButton("+5") { weightText = adjustWeight(weightText, 5.0) }
+            StepButton("+5") {
+                weightText = adjustWeight(weightText, 5.0)
+                weightEditedByUser = true
+                upgradeAdopted = false
+            }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -277,14 +369,23 @@ fun SetLoggerPanel(
             modifier = Modifier.fillMaxWidth(),
             onClick = {
                 val weight = weightText.toDoubleOrNull()?.let { snapToHalf(it) }
+                val warmupNow = isWarmup
                 when (slot.metric) {
-                    MetricType.WEIGHT_REPS -> onComplete(weight, reps, null, null, isWarmup)
+                    MetricType.WEIGHT_REPS -> onComplete(weight, reps, null, null, warmupNow)
                     MetricType.ISOMETRIC_SEC -> {
                         val measuredSec = (isoElapsedMs / 1000L).toInt()
                         val finalSec = if (measuredSec > 0) measuredSec else (slot.durationMin ?: 1)
-                        onComplete(weight, null, finalSec, null, isWarmup)
+                        onComplete(weight, null, finalSec, null, warmupNow)
                     }
-                    MetricType.DISTANCE_M -> onComplete(weight, null, null, distanceText.toDoubleOrNull(), isWarmup)
+                    MetricType.DISTANCE_M -> onComplete(weight, null, null, distanceText.toDoubleOrNull(), warmupNow)
+                }
+                // 热身组打完后自动退出热身并恢复正式组推荐重量，省去手动调回
+                if (warmupNow) {
+                    isWarmup = false
+                    weightEditedByUser = false
+                    upgradeAdopted = false
+                    val formalWeight = activeRec?.weightKg ?: slot.latestWeightKg ?: slot.targetWeightKg
+                    weightText = formalWeight?.let { trimNumber(it) } ?: ""
                 }
             }
         )
@@ -317,7 +418,11 @@ fun SetLoggerPanel(
                 onCancel = { padTarget = null },
                 onConfirm = { raw ->
                     when (target) {
-                        PadTarget.WEIGHT -> weightText = snapToHalf(raw.toDoubleOrNull() ?: 0.0).let(::trimNumber)
+                        PadTarget.WEIGHT -> {
+                            weightText = snapToHalf(raw.toDoubleOrNull() ?: 0.0).let(::trimNumber)
+                            weightEditedByUser = true
+                            upgradeAdopted = false
+                        }
                         PadTarget.REPS -> reps = (raw.toIntOrNull() ?: reps).coerceIn(1, 999)
                         PadTarget.DISTANCE -> distanceText = trimNumber(raw.toDoubleOrNull() ?: 0.0)
                         PadTarget.DURATION -> onSetIso(raw.toIntOrNull() ?: 0)
