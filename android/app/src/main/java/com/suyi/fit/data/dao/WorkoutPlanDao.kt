@@ -46,6 +46,9 @@ interface WorkoutPlanDao {
     @Query("SELECT * FROM block_exercises WHERE block_id = :blockId ORDER BY sort_order ASC")
     suspend fun slotsForBlock(blockId: String): List<BlockExerciseEntity>
 
+    @Query("SELECT * FROM block_exercises WHERE id = :slotId")
+    suspend fun slot(slotId: String): BlockExerciseEntity?
+
     @Query("SELECT * FROM workout_blocks WHERE id = :blockId")
     suspend fun block(blockId: String): WorkoutBlockEntity?
 
@@ -121,6 +124,18 @@ interface WorkoutPlanDao {
 
     @Query("UPDATE workout_days SET is_archived = 1 WHERE id = :dayId")
     suspend fun archiveDay(dayId: String)
+
+    @Query("UPDATE workout_days SET title = :title, subtitle = :subtitle WHERE id = :dayId")
+    suspend fun updateDayMeta(dayId: String, title: String, subtitle: String)
+
+    @Query("UPDATE workout_days SET sort_order = :sortOrder WHERE id = :dayId")
+    suspend fun updateDaySortOrder(dayId: String, sortOrder: Int)
+
+    @Query("UPDATE workout_blocks SET sort_order = :sortOrder WHERE id = :blockId")
+    suspend fun updateBlockSortOrder(blockId: String, sortOrder: Int)
+
+    @Query("DELETE FROM workout_blocks WHERE id = :blockId")
+    suspend fun deleteBlock(blockId: String)
 
     @Query("DELETE FROM block_exercises WHERE id = :slotId")
     suspend fun deleteSlot(slotId: String)

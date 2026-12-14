@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -58,6 +59,9 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
     val ui by vm.state.collectAsStateWithLifecycle()
     var editingDayId by remember { mutableStateOf<String?>(null) }
     var endDialogOpen by remember { mutableStateOf(false) }
+    var addDayDialogOpen by remember { mutableStateOf(false) }
+    var importModeDialogOpen by remember { mutableStateOf(false) }
+    var pendingOverwriteTemplates by remember { mutableStateOf(true) }
 
     val view = LocalView.current
     val keepOnActive = ui.keepScreenOn && ui.execution != null
@@ -67,7 +71,7 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
     }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(vm::importFrom)
+        uri?.let { vm.importFrom(it, pendingOverwriteTemplates) }
     }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -83,7 +87,8 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
                 days = ui.days,
                 onStart = vm::startDay,
                 onEdit = { editingDayId = it },
-                onImport = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
+                onAddDay = { addDayDialogOpen = true },
+                onImport = { importModeDialogOpen = true },
                 onExport = { exportLauncher.launch("fit-backup-" + System.currentTimeMillis() + ".json") }
             )
 
@@ -183,16 +188,113 @@ fun TodayScreen(vm: WorkoutViewModel, haptics: Haptics) {
     }
 
     editingDayId?.let { id ->
-        ui.days.firstOrNull { it.id == id }?.let { day ->
+        val dayIndex = ui.days.indexOfFirst { it.id == id }
+        val day = ui.days.getOrNull(dayIndex)
+        if (day != null) {
             TemplateEditSheet(
                 day = day,
+                canArchiveDay = ui.days.size > 1,
+                canMoveDayUp = dayIndex > 0,
+                canMoveDayDown = dayIndex < ui.days.lastIndex,
+                allExercises = ui.allExercises,
                 onDismiss = { editingDayId = null },
+                onUpdateDayMeta = { title, subtitle -> vm.updateDayMeta(day.id, title, subtitle) },
+                onMoveDay = { delta -> vm.moveDay(day.id, delta) },
+                onArchiveDay = { vm.archiveDay(day.id) { editingDayId = null } },
+                onAddBlock = { type, rMin, rMax, rest -> vm.addBlock(day.id, type, rMin, rMax, rest) },
+                onUpdateBlockConfig = vm::updateBlockConfig,
+                onMoveBlock = { blockId, delta -> vm.moveBlock(day.id, blockId, delta) },
+                onDeleteBlock = vm::deleteBlock,
                 onSlotWeight = vm::editSlotWeight,
-                onBlockRounds = vm::editBlockRounds,
-                onAddExercise = vm::addCustomExercise
+                onDeleteSlot = vm::deleteSlot,
+                onAddSlotFromMaster = vm::addSlotFromMaster,
+                onAddCustomExercise = vm::addCustomExercise,
+                onUpdateSlotDetails = vm::updateSlotDetails
             )
         }
     }
+
+    if (addDayDialogOpen) {
+        CreateDayDialog(
+            onDismiss = { addDayDialogOpen = false },
+            onConfirm = { title, subtitle ->
+                addDayDialogOpen = false
+                vm.createDay(title, subtitle) { newDayId -> editingDayId = newDayId }
+            }
+        )
+    }
+
+    if (importModeDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { importModeDialogOpen = false },
+            containerColor = FitColors.SurfaceHigh,
+            title = { Text("导入备份策略", color = FitColors.TextPrimary) },
+            text = {
+                Text(
+                    text = "v1 / v2 JSON 备份均自动识别。导入 v2 备份时请选择模板处理方式（历史训练记录始终去重合并）：",
+                    color = FitColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingOverwriteTemplates = true
+                    importModeDialogOpen = false
+                    importLauncher.launch(arrayOf("application/json", "text/plain"))
+                }) { Text("覆盖恢复模板", color = FitColors.Signal) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        pendingOverwriteTemplates = false
+                        importModeDialogOpen = false
+                        importLauncher.launch(arrayOf("application/json", "text/plain"))
+                    }) { Text("仅合并记录", color = FitColors.TextPrimary) }
+                    TextButton(onClick = { importModeDialogOpen = false }) {
+                        Text("取消", color = FitColors.TextSecondary)
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CreateDayDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String, String) -> Unit
+) {
+    var title by remember { mutableStateOf("") }
+    var subtitle by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = FitColors.SurfaceHigh,
+        title = { Text("新建训练日", color = FitColors.TextPrimary) },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it.take(40) },
+                    singleLine = true,
+                    label = { Text("训练日名称（如：腿部 B）") }
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = subtitle,
+                    onValueChange = { subtitle = it.take(60) },
+                    singleLine = true,
+                    label = { Text("副标题（可选）") }
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = title.isNotBlank(), onClick = { onConfirm(title.trim(), subtitle.trim()) }) {
+                Text("创建并编辑", color = FitColors.Signal)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = FitColors.TextSecondary) }
+        }
+    )
 }
 
 @Composable
@@ -207,6 +309,7 @@ private fun PlanPicker(
     days: List<PlanDay>,
     onStart: (String) -> Unit,
     onEdit: (String) -> Unit,
+    onAddDay: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit
 ) {
@@ -267,13 +370,16 @@ private fun PlanPicker(
             Spacer(Modifier.height(10.dp))
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(4.dp))
+        GhostButton(text = "＋ 新增训练日", modifier = Modifier.fillMaxWidth(), onClick = onAddDay)
+
+        Spacer(Modifier.height(20.dp))
         Hairline()
         Spacer(Modifier.height(16.dp))
-        MicroLabel("数据", color = FitColors.TextSecondary)
+        MicroLabel("数据备份（离线）", color = FitColors.TextSecondary)
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GhostButton(text = "导入 v1 备份", modifier = Modifier.weight(1f), onClick = onImport)
+            GhostButton(text = "导入备份", modifier = Modifier.weight(1f), onClick = onImport)
             GhostButton(text = "导出全量备份", modifier = Modifier.weight(1f), onClick = onExport)
         }
         Spacer(Modifier.height(24.dp))

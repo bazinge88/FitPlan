@@ -5,8 +5,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.suyi.fit.data.LoggedReceipt
 import com.suyi.fit.data.backup.ImportReport
+import com.suyi.fit.data.entity.ExerciseMasterEntity
 import com.suyi.fit.data.entity.LoggedSetEntity
 import com.suyi.fit.di.AppContainer
+import com.suyi.fit.domain.BlockType
 import com.suyi.fit.domain.ExercisePrSummary
 import com.suyi.fit.domain.ExerciseTelemetryPoint
 import com.suyi.fit.domain.Invariants
@@ -65,6 +67,7 @@ data class SessionSummaryUi(
 data class WorkoutUiState(
     val loading: Boolean = true,
     val days: List<PlanDay> = emptyList(),
+    val allExercises: List<ExerciseMasterEntity> = emptyList(),
     val execution: ExecutionState? = null,
     val resumeBanner: Boolean = false,
     val message: String? = null,
@@ -93,6 +96,11 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             container.planRepository.observeDays().collect { days ->
                 _state.update { it.copy(days = days) }
+            }
+        }
+        viewModelScope.launch {
+            container.planRepository.observeExercises().collect { exercises ->
+                _state.update { it.copy(allExercises = exercises) }
             }
         }
         viewModelScope.launch {
@@ -528,9 +536,9 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
         return "上次 $joined$suffix"
     }
 
-    fun importFrom(uri: Uri) {
+    fun importFrom(uri: Uri, overwriteTemplates: Boolean = true) {
         viewModelScope.launch {
-            val report = container.backupService.importFrom(uri)
+            val report = container.backupService.importFrom(uri, overwriteTemplates)
             _state.update { it.copy(message = report.summary) }
             if (report.success) {
                 val restored = container.sessionRepository.restore()
@@ -548,6 +556,70 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun createDay(title: String, subtitle: String, onCreated: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val id = container.planRepository.createDay(title, subtitle)
+            container.haptics.confirm()
+            _state.update { it.copy(message = "已新建训练日：" + title.trim()) }
+            onCreated(id)
+        }
+    }
+
+    fun updateDayMeta(dayId: String, title: String, subtitle: String) {
+        viewModelScope.launch {
+            container.planRepository.updateDayMeta(dayId, title, subtitle)
+            container.haptics.tick()
+        }
+    }
+
+    fun moveDay(dayId: String, delta: Int) {
+        viewModelScope.launch {
+            container.planRepository.moveDay(dayId, delta)
+            container.haptics.tick()
+        }
+    }
+
+    fun archiveDay(dayId: String, onArchived: () -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = container.planRepository.archiveDay(dayId)
+            if (ok) {
+                container.haptics.soft()
+                _state.update { it.copy(message = "已归档训练日（历史记录保留）") }
+                onArchived()
+            } else {
+                _state.update { it.copy(message = "至少保留 1 个训练日") }
+            }
+        }
+    }
+
+    fun addBlock(dayId: String, type: BlockType, roundsMin: Int, roundsMax: Int, restSec: Int) {
+        viewModelScope.launch {
+            container.planRepository.addBlock(dayId, type, roundsMin, roundsMax, restSec)
+            container.haptics.tick()
+        }
+    }
+
+    fun updateBlockConfig(blockId: String, type: BlockType, roundsMin: Int, roundsMax: Int, restSec: Int) {
+        viewModelScope.launch {
+            container.planRepository.updateBlockConfig(blockId, type, roundsMin, roundsMax, restSec)
+            container.haptics.tick()
+        }
+    }
+
+    fun moveBlock(dayId: String, blockId: String, delta: Int) {
+        viewModelScope.launch {
+            container.planRepository.moveBlock(dayId, blockId, delta)
+            container.haptics.tick()
+        }
+    }
+
+    fun deleteBlock(blockId: String) {
+        viewModelScope.launch {
+            container.planRepository.deleteBlock(blockId)
+            container.haptics.soft()
+        }
+    }
+
     fun editSlotWeight(slotId: String, weightKg: Double?) {
         viewModelScope.launch {
             container.planRepository.updateSlotWeight(slotId, weightKg)
@@ -562,10 +634,68 @@ class WorkoutViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun addCustomExercise(blockId: String, name: String, metric: MetricType, weightKg: Double?) {
+    fun deleteSlot(slotId: String) {
         viewModelScope.launch {
-            container.planRepository.addCustomSlot(blockId, name, metric, weightKg)
+            container.planRepository.deleteSlot(slotId)
+            container.haptics.soft()
+        }
+    }
+
+    fun addSlotFromMaster(blockId: String, exerciseId: String, weightKg: Double?) {
+        viewModelScope.launch {
+            container.planRepository.addSlotFromMaster(blockId, exerciseId, weightKg)
+            container.haptics.tick()
+        }
+    }
+
+    fun addCustomExercise(
+        blockId: String,
+        name: String,
+        metric: MetricType,
+        weightKg: Double?,
+        laterality: Laterality = Laterality.BILATERAL
+    ) {
+        viewModelScope.launch {
+            container.planRepository.addCustomSlot(blockId, name, metric, weightKg, laterality)
             _state.update { it.copy(message = "已加入模板：" + name) }
+        }
+    }
+
+    fun updateSlotDetails(
+        slotId: String,
+        name: String,
+        metric: MetricType,
+        laterality: Laterality,
+        targetWeightKg: Double?,
+        repsMin: Int?,
+        repsMax: Int?,
+        clusterPattern: String?,
+        intraRestSec: Int?,
+        durationMin: Int?,
+        durationMax: Int?,
+        distanceMeters: Double?,
+        cueText: String?,
+        finalCueText: String?
+    ) {
+        viewModelScope.launch {
+            container.planRepository.updateSlotDetails(
+                slotId = slotId,
+                name = name,
+                metric = metric,
+                laterality = laterality,
+                targetWeightKg = targetWeightKg,
+                repsMin = repsMin,
+                repsMax = repsMax,
+                clusterPattern = clusterPattern,
+                intraRestSec = intraRestSec,
+                durationMin = durationMin,
+                durationMax = durationMax,
+                distanceMeters = distanceMeters,
+                cueText = cueText,
+                finalCueText = finalCueText
+            )
+            container.haptics.confirm()
+            _state.update { it.copy(message = "槽位已更新") }
         }
     }
 

@@ -276,6 +276,56 @@ class DataLayerTest {
         assertTrue(md.contains("单手农夫行走"))
     }
 
+    @Test
+    fun templateCrudNeverMutatesHistoricalSnapshots() = runTest {
+        V2DatabaseSeeder(database).seedIfNeeded()
+        LegacyV1Importer(database).import(LEGACY_FIXTURE)
+        val repo = com.suyi.fit.data.PlanRepository(database.workoutPlanDao())
+
+        // 新建训练日、复用主档动作、修改动作名与群聚模式
+        val customDayId = repo.createDay("核心强化", "周日补充")
+        val day = repo.day(customDayId)!!
+        assertEquals(1, day.blocks.size)
+        val blockId = day.blocks.first().id
+        repo.addSlotFromMaster(blockId, "ex_incline_db_press", 25.0)
+        val slotId = repo.day(customDayId)!!.blocks.first().slots.first().id
+
+        repo.updateSlotDetails(
+            slotId = slotId,
+            name = "上斜哑铃推举（改名）",
+            metric = MetricType.WEIGHT_REPS,
+            laterality = com.suyi.fit.domain.Laterality.BILATERAL,
+            targetWeightKg = 27.5,
+            repsMin = 6,
+            repsMax = 8,
+            clusterPattern = "5+3",
+            intraRestSec = 20,
+            durationMin = null,
+            durationMax = null,
+            distanceMeters = null,
+            cueText = "控制离心",
+            finalCueText = "最后一组力竭"
+        )
+
+        val updatedSlot = repo.day(customDayId)!!.blocks.first().slots.first()
+        assertEquals("上斜哑铃推举（改名）", updatedSlot.name)
+        assertEquals("5+3", updatedSlot.clusterPattern)
+        assertEquals(20, updatedSlot.intraRestSec)
+
+        // 铁律：历史快照里的 exercise_name_snapshot 绝不能被模板改名污染
+        val historicalSets = database.sessionExecutionDao().allSets()
+            .filter { it.exerciseId == "ex_incline_db_press" }
+        assertTrue(historicalSets.isNotEmpty())
+        assertTrue(historicalSets.all { it.exerciseNameSnapshot == "上斜哑铃卧推" })
+
+        // 删除槽位、删除块、归档自定义日均正常；但不能归档最后一个活跃训练日
+        repo.deleteSlot(slotId)
+        assertTrue(repo.day(customDayId)!!.blocks.first().slots.isEmpty())
+        repo.deleteBlock(blockId)
+        assertTrue(repo.day(customDayId)!!.blocks.isEmpty())
+        assertTrue(repo.archiveDay(customDayId))
+    }
+
     companion object {
         /** 两个归档会话：一个含次数动作，一个含等长 + 距离动作。 */
         private val LEGACY_FIXTURE = """

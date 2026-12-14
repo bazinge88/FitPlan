@@ -40,7 +40,7 @@ android/app/src/main/java/com/suyi/fit/
 │   ├── dao/                  # WorkoutPlanDao / SessionExecutionDao / TelemetryAndHistoryDao
 │   ├── seed/                 # 4 天计划与幂等 Seeder
 │   ├── backup/               # 零依赖 JSON、v1 导入器、v2 备份服务、槽位映射
-│   ├── FitDatabase.kt        # version 1，exportSchema，无破坏性迁移
+│   ├── FitDatabase.kt        # version 2，显式 MIGRATION_1_2，exportSchema，无破坏性迁移
 │   ├── PlanRepository.kt
 │   ├── SessionRepository.kt  # 原子落盘 / 断点恢复 / 跨日切换
 │   └── TelemetryRepository.kt
@@ -97,7 +97,7 @@ android/app/src/main/java/com/suyi/fit/
 
 ## 设计取舍（与初版任务书的差异，均已确认）
 
-- **数据库从 version 1 起步**：v1 并不存在 Room Schema（是 IndexedDB），因此不做虚构的 `MIGRATION_1_2`，改为"v1 JSON 导入 + v2 本地备份"，`exportSchema=true` 为未来 1→2 留档。
+- **数据库显式迁移**：Room schema `version = 2`（已导出 `1.json` 与 `2.json`），`MIGRATION_1_2` 经 `MigrationTestHelper` 验证，严禁 `fallbackToDestructiveMigration`。v1（IndexedDB）历史数据经 JSON 导入，v2 全量备份支持 `@Upsert` 覆盖模板或仅合并历史。
 - **重量用 `Double`（REAL）而非 `Float`**：避免二进制浮点在容量/PR 聚合中累积误差，显示层统一 0.5kg 吸附，UI 体验与 Float 一致。
 - **计时提醒只走 VibrationEffect**：不申请通知权限、不建通知渠道、不碰 AudioFocus，比"静默通知"更彻底地保证不打断蓝牙音乐。
 - **无导航库**：两个主视图用一个 `rememberSaveable` 的 tab 状态切换，省掉一整条 Navigation 依赖。
@@ -105,7 +105,8 @@ android/app/src/main/java/com/suyi/fit/
 ## 验证
 
 ```text
-Gradle      clean testDebugUnitTest assembleDebug   BUILD SUCCESSFUL
-Unit tests  20 passed / 0 failed（DataLayer 4、FSM 6、SessionExecution 4、ChartGeometry 5、AppSmoke 1）
-Lint        0 errors, 32 warnings（版本提示、v1 图标规格等非阻塞项）
+Gradle      clean testDebugUnitTest assembleDebug assembleRelease   BUILD SUCCESSFUL
+Unit tests  35 passed / 0 failed（DataLayer 8、FSM 11、SessionExecution 9、ChartGeometry 6、AppSmoke 1）
+Lint        0 errors, 28 warnings（依赖版本提示、targetSdk 36 等非阻塞项）
+Artifact    artifacts/Fit-2.1.0.apk（versionCode=4, applicationId=com.suyi.fit, debug keystore 覆盖安装）
 ```

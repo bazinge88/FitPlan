@@ -9,7 +9,13 @@
 | 2.1-P1 | 底层缺陷根治 + Room v1→v2 迁移加固 | 通过 | 30/30 单测全绿（含 `MigrationTestHelper` 1→2、非线性跳块、重启 extend、响应式历史 Flow、v2 `@Upsert` 备份）；`assembleDebug` + `lintDebug` 0 errors |
 | 2.1-P2 | 健身房单手极速训练流（Undo/热身/等长/群聚/PR战报/常亮） | 通过 | 33/33 单测全绿（含单步原子撤销、热身不覆写负重、历史排除 PR 判定）；`clean testDebugUnitTest assembleDebug` + `lintDebug` 0 errors |
 | 2.1-P3 | 历史双视图（动作库 & PR 看板 + 月度摘要 + Markdown 导出） | 通过 | 34/34 单测全绿（含动作库 PR 聚合与 Markdown 导出验证）；`clean testDebugUnitTest assembleDebug` + `lintDebug` 0 errors |
-| 2.1-P4 | 完整计划编辑器 + 备份策略 + 资源清理 + Release APK | 进行中 | 待验证 |
+| 2.1-P4 | 完整计划编辑器 + 备份策略 + 资源清理 + Release APK | 通过 | 35/35 单测全绿（含模板 CRUD 不污染历史快照验证）；`clean testDebugUnitTest assembleDebug :app:lintDebug assembleRelease` 全绿（Lint 0 errors, 28 warnings）；交付 `artifacts/Fit-2.1.0.apk`（SHA-256 `255615dac5e7c93db94eebd1d0b28ae44bfc8c6876726204172a51268cbf91a0`） |
+
+### Fit 2.1 关键演进摘要
+
+- **Schema 迁移（v1 → v2）**：`workout_sessions` 新增 `pending_optional_round`、`completed_block_ids`，显式编写 `MIGRATION_1_2` 并导出 `schemas/com.suyi.fit.data.FitDatabase/2.json`，由 `MigrationTestHelper` 验证升级零丢数；严禁 `fallbackToDestructiveMigration`。
+- **底层缺陷根治**：非线性跳块不再提前结束会话且保留块内 `slotIndex`；弹性轮次到达 `roundsMin` 即启动轮间休息；修复 `WorkoutViewModel.finishBlockNow()` 漏判完赛；重写 `RestState.extend()` 杜绝重启后单调/墙钟混域；历史页改由 Room Flow 驱动自动刷新并修复 Toast 定位；修复曲线 X 轴日期截断；v2 备份恢复改用 `@Upsert` 避免父表 `ON DELETE CASCADE` 级联误删并保留归档项；全处消除空块 `slots.first()` 崩溃风险。
+- **训练流与洞察**：单步原子撤销（`undoSetAtomically`）、热身组模式（不推轮次/不改负重/不污容量与 PR）、ViewModel 托管等长计时（切 Tab 不丢、手动填秒、`±5s`、达标震动）、非对称群聚、上次战绩单行速览、训练中息屏常亮、完赛新 PR 战报；历史页双视图（训练日志 + 动作/PR 看板）、月度统计、整次训练删除、Markdown 日志导出；完整计划编辑器（训练日/块/槽位全 CRUD 与动作主档复用）+ 导入策略二选一；清理 11 个未引用 v1 `splash.png`。
 
 ## Fit 2.0 原始阶段状态（全部通过）
 
@@ -30,7 +36,11 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 ./gradlew clean testDebugUnitTest assembl
 JAVA_HOME=/opt/homebrew/opt/openjdk@21 ./gradlew :app:lintDebug
 ```
 
-结果：BUILD SUCCESSFUL；单元测试 20/20 通过；Lint 0 errors（32 warnings：依赖版本提示、v1 图标规格、targetSdk 36 等非阻塞项）。
+结果：BUILD SUCCESSFUL；单元测试 35/35 通过（AppSmoke 1、ChartGeometry 6、DataLayer 8、SessionExecution 9、WorkoutFsm 11）；Lint 0 errors（28 warnings：依赖版本提示、targetSdk 36 等非阻塞项）。
+
+### 交付产物（可覆盖安装）
+- `artifacts/Fit-2.1.0.apk`（`versionCode = 4`，`versionName = "2.1.0"`，`applicationId = "com.suyi.fit"`，debug keystore 签名，8.5MB）
+- `artifacts/Fit-2.1.0.apk.sha256`：`255615dac5e7c93db94eebd1d0b28ae44bfc8c6876726204172a51268cbf91a0`
 
 ## 规格校正（已确认）
 
